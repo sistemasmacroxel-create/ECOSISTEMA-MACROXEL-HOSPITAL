@@ -1,4 +1,4 @@
-/* Macroxel Control Central - camara de transferencias, extension v2: escaneo continuo.
+/* Macroxel Control Central - camara de transferencias, extension v3: QR pequeños, confirmacion visual y escaneo continuo.
    No modifica inventarios: utiliza el carrito y validacion existentes. */
 (function(){
   'use strict';
@@ -7,19 +7,55 @@
   const $=id=>document.getElementById(id);
   let overlay=null,status=null,html5Scanner=null,starting=null,scannerSupported=false;
   let active=false,busy=false,cycle=0,torch=false,trackedCode='',photoBusy=false;
-  let stopping=Promise.resolve();
+  let stopping=Promise.resolve(),feedbackTimer=0,scanCount=0,scanPieces=0;
   const clean=s=>String(s==null?'':s).trim().replace(/\s+/g,'');
   const onlyDigits=s=>clean(s).replace(/\D/g,'');
   function notice(message){if(status)status.textContent=message;}
+  function scanFeedback(kind,message){
+    const box=$('mxScanPreview'),flag=$('mxScanFlag');
+    if(!box||!flag)return;
+    clearTimeout(feedbackTimer);
+    box.dataset.feedback=kind;
+    flag.textContent=message;
+    flag.hidden=false;
+    if(kind==='reading')return;
+    feedbackTimer=setTimeout(()=>{delete box.dataset.feedback;flag.hidden=true;},kind==='success'?900:1500);
+  }
+  function resetFeedback(){
+    clearTimeout(feedbackTimer);
+    const box=$('mxScanPreview'),flag=$('mxScanFlag');
+    if(box)delete box.dataset.feedback;
+    if(flag)flag.hidden=true;
+  }
+  function recordSuccess(result){
+    scanCount++;scanPieces+=Number(result?.pzs)||0;
+    $('mxScanCount').textContent=scanCount+' lecturas agregadas · '+scanPieces+' pzs';
+    $('mxScanLast').textContent=result?.message||'Producto agregado al carrito.';
+    scanFeedback('success','✓ AGREGADO AL CARRITO');
+    try{navigator.vibrate?.(80)}catch(_e){}
+  }
   function buildUI(){
     if(overlay)return;
     const css=document.createElement('style');css.id='mx-scan-transfer-style';css.textContent=
       '#mxTransferScanner{min-height:42px;padding:8px 12px;border-radius:10px;background:#064e62;color:white;border:0;font-weight:800;white-space:nowrap;cursor:pointer}' +
       '#mxScanOverlay{position:fixed;inset:0;z-index:2147483100;background:rgba(2,16,30,.9);display:none;align-items:center;justify-content:center;padding:12px}' +
       '#mxScanOverlay.mx-open{display:flex}' +
-      '#mxScanBox{width:min(520px,100%);background:#fff;color:#163240;border-radius:17px;padding:15px;box-shadow:0 20px 70px #001a2b}' +
-      '#mxScanReader{width:100%;height:auto;min-height:220px;max-height:60vh;overflow:hidden;background:#061d29;border-radius:10px}' +
-      '#mxScanReader video{width:100%!important;max-height:55vh!important;object-fit:contain!important}' +
+      '#mxScanBox{width:min(520px,100%);background:#fff;color:#163240;border-radius:17px;padding:15px;max-height:calc(100dvh - 28px);overflow:auto;box-shadow:0 20px 70px #001a2b}' +
+      '#mxScanPreview{position:relative;overflow:hidden;border-radius:10px;background:#061d29}' +
+      '#mxScanReader{width:100%;height:auto;min-height:180px;max-height:48vh;overflow:hidden;background:#061d29;border-radius:10px}' +
+      '#mxScanGuide{position:absolute;pointer-events:none;inset:19% 19%;border:2px solid rgba(255,255,255,.8);border-radius:12px;box-shadow:0 0 0 1px rgba(0,0,0,.3);z-index:2}' +
+      '#mxScanPreview:after{content:"";position:absolute;inset:0;pointer-events:none;z-index:3;border-radius:10px}' +
+      '#mxScanPreview[data-feedback="reading"]:after{box-shadow:inset 0 0 0 4px #fbbf24}' +
+      '#mxScanPreview[data-feedback="success"]:after{background:rgba(34,197,94,.26);box-shadow:inset 0 0 0 7px #22c55e;animation:mxScanGreen .85s ease-out}' +
+      '#mxScanPreview[data-feedback="error"]:after{box-shadow:inset 0 0 0 5px #ef4444}' +
+      '@keyframes mxScanGreen{0%,35%{background:rgba(34,197,94,.48)}100%{background:rgba(34,197,94,.08)}}' +
+      '#mxScanFlag{position:absolute;z-index:4;left:8px;right:8px;top:10px;padding:10px;border-radius:8px;background:#854d0e;color:white;text-align:center;font-weight:900;pointer-events:none}' +
+      '#mxScanFlag[hidden]{display:none!important}' +
+      '#mxScanPreview[data-feedback="success"] #mxScanFlag{background:#15803d}' +
+      '#mxScanPreview[data-feedback="error"] #mxScanFlag{background:#b91c1c}' +
+      '#mxScanCount{font-size:14px;font-weight:800;color:#166534;margin:8px 0 2px}' +
+      '#mxScanLast{font-size:12px;font-weight:700;color:#166534;min-height:16px;overflow-wrap:anywhere}' +
+      '#mxScanReader video{width:100%!important;max-height:48vh!important;object-fit:contain!important}' +
       '#mxScanReader img{display:none!important}' +
       '#mxScanPhoto{display:none}' +
       '#mxScanPhotoReader{position:fixed;left:-10000px;top:0;width:320px;pointer-events:none}' +
@@ -38,7 +74,7 @@
     overlay.setAttribute('aria-modal','true');
     overlay.setAttribute('aria-label','Escanear productos para transferencia');
     overlay.innerHTML='<div id="mxScanBox"><div class="mx-scan-heading"><h3 style="margin:4px 0 12px">📷 Escáner de transferencias</h3><button type="button" id="mxScanClose" aria-label="Cerrar cámara">✕</button></div>'+
-      '<div id="mxScanReader" aria-label="Vista de cámara escaneando códigos"></div><p id="mxScanStatus" role="status">Preparando cámara...</p>'+
+      '<div id="mxScanPreview"><div id="mxScanReader" aria-label="Vista de cámara escaneando códigos"></div><div id="mxScanGuide" aria-hidden="true"></div><div id="mxScanFlag" hidden aria-hidden="true"></div></div><div id="mxScanCount">0 lecturas agregadas · 0 pzs</div><div id="mxScanLast"></div><p id="mxScanStatus" role="status" aria-live="polite">Preparando cámara...</p>'+
       '<div class="mx-scan-actions"><button type="button" id="mxScanRepeat" disabled>Repetir código</button><button type="button" id="mxScanTorch">🔦 Linterna</button><button type="button" id="mxScanUpload">🖼 Leer foto del código</button><input id="mxScanPhoto" type="file" accept="image/*" /></div>'+
       '<label for="mxScanManual" style="font-size:12px;font-weight:800">Código manual (si la cámara no reconoce)</label>'+
       '<input id="mxScanManual" autocomplete="off" placeholder="0570.00 o código de barras" />'+
@@ -92,7 +128,7 @@
     try{await current.clear();}catch(_e){}
   }
   function stop(){
-    active=false;cycle++;trackedCode='';
+    active=false;cycle++;trackedCode='';resetFeedback();
     if(overlay)overlay.classList.remove('mx-open');
     if($('mxScanRepeat'))$('mxScanRepeat').disabled=true;
     // Serializar el cierre con el arranque anterior.
@@ -181,7 +217,12 @@
     trackedCode=clean(raw);
     $('mxScanRepeat').disabled=true;
     try{$('mxScanManual').blur();}catch(_e){}
+    scanFeedback('reading','CÓDIGO LEÍDO · VALIDANDO');
+    notice('Código leído. Validando lote y piezas...');
     try{
+      // Ceder un turno para pintar la señal antes de validar inventario.
+      await new Promise(resolve=>setTimeout(resolve,0));
+      if(!active||myCycle!==cycle)return;
       const structured=decodeLabelQr(raw);
       const resolved=structured?null:await resolveCode(raw);
       const payload=structured||{clave:resolved?.key||'',barcode:resolved?.barcode||'',pzs:1};
@@ -202,12 +243,14 @@
         const q=$('transferQ');if(q){q.value=payload.clave;q.dispatchEvent(new Event('input',{bubbles:true}));}
       }
       if(active&&myCycle===cycle){
+        if(result?.ok)recordSuccess(result);
+        else scanFeedback('error','NO AGREGADO · REVISA EL AVISO');
         notice((result?.message||'No se pudo incorporar el código.')+' · Escanea otro producto o pulsa Repetir código.');
         $('mxScanManual').value='';
       }
     }catch(e){
       const message='No se pudo agregar el escaneo: '+(e?.message||e);
-      if(active&&myCycle===cycle)notice(message+' · Puedes intentar otro código.');
+      if(active&&myCycle===cycle){scanFeedback('error','NO AGREGADO');notice(message+' · Puedes intentar otro código.');}
       const st=$('transferInventoryStatus');if(st)st.textContent=message;
       const cartSt=$('transferSendStatus');if(cartSt){cartSt.textContent=message;cartSt.style.color='#991b1b';}
     }finally{busy=false;if(active&&myCycle===cycle)$('mxScanRepeat').disabled=false;}
@@ -236,32 +279,78 @@
       setTimeout(()=>resolve(typeof window.Html5Qrcode==='function'),9000);
     });
   }
+  function createScanner(formats){
+    // Safari puede no ofrecer BarcodeDetector; ZXing local sigue disponible.
+    const opts={formatsToSupport:formats,verbose:false,useBarCodeDetectorIfSupported:true};
+    try{return new Html5Qrcode('mxScanReader',opts);}
+    catch(_e){return new Html5Qrcode('mxScanReader',{...opts,useBarCodeDetectorIfSupported:false});}
+  }
+  function enhanceCapture(scanner){
+    // Adaptador sólo de esta instancia: la versión local de html5-qrcode reduce
+    // el canvas al ancho CSS del teléfono. Restaurar píxeles reales del sensor.
+    // Intercalar QR centrado (más detalle) y fotograma completo (todos los códigos).
+    if(typeof scanner.scanContext!=='function')return;
+    const original=scanner.scanContext;
+    const qrFormat=window.Html5QrcodeSupportedFormats?.QR_CODE;
+    let qrDecoder=null,frame=0;
+    try{if(Number.isInteger(qrFormat))qrDecoder=createScanner([qrFormat]).qrcode;}catch(_e){}
+    scanner.scanContext=function(success,error){
+      if(!active||busy||photoBusy)return Promise.resolve(false);
+      const video=this.renderedCamera?.getSurface?.(),canvas=this.canvasElement,ctx=this.context;
+      const vw=video?.videoWidth||0,vh=video?.videoHeight||0;
+      if(!canvas||!ctx||!vw||!vh)return original.call(this,success,error);
+      const phase=frame++%3,detail=phase!==2&&!!qrDecoder;
+      const fraction=detail ? 0.64 : 1;
+      const sw=Math.max(1,Math.round(vw*fraction)),sh=Math.max(1,Math.round(vh*fraction));
+      const sx=Math.round((vw-sw)/2),sy=Math.round((vh-sh)/2);
+      const scale=Math.min(1,(detail?960:720)/Math.max(sw,sh));
+      const w=Math.max(1,Math.round(sw*scale)),h=Math.max(1,Math.round(sh*scale));
+      const decoder=this.qrcode;
+      try{
+        if(canvas.width!==w)canvas.width=w;
+        if(canvas.height!==h)canvas.height=h;
+        ctx.setTransform(1,0,0,1,0,0);
+        ctx.drawImage(video,sx,sy,sw,sh,0,0,w,h);
+        if(detail)this.qrcode=qrDecoder;
+        return original.call(this,success,error);
+      }catch(_e){return original.call(this,success,error);}
+      finally{this.qrcode=decoder;}
+    };
+  }
   async function startCamera(myCycle){
-    const scanner=new Html5Qrcode('mxScanReader',{
-      formatsToSupport:acceptedFormats(),verbose:false,
-      experimentalFeatures:{useBarCodeDetectorIfSupported:false}
-    });
+    const scanner=createScanner(acceptedFormats());
+    enhanceCapture(scanner);
     html5Scanner=scanner;
-    const config={fps:12,aspectRatio:1.33333};
+    // La cámara trasera no requiere otra lectura reflejada por fotograma.
+    const config={fps:20,disableFlip:true,videoConstraints:{
+      facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}
+    }};
     const onSuccess=(value)=>{
       if(!active||myCycle!==cycle||busy||photoBusy||!clean(value)||clean(value)===trackedCode)return;
-      notice('✓ Código leído: '+value+'. Buscando producto...');
       const input=$('mxScanManual');if(input)input.value=value;
-      try{navigator.vibrate?.(100)}catch(_e){}
       void handleCode(value);
     };
-    // Si la cámara trasera falla, se intenta una de las disponibles.
     try{
       await scanner.start({facingMode:'environment'},config,onSuccess,()=>{});
     }catch(primaryError){
       if(!active||cycle!==myCycle)return;
-      const devices=await Html5Qrcode.getCameras().catch(()=>[]);
-      const rear=devices.find(d=>/back|rear|environment|trasera|posterior/i.test(d.label))||devices.at(-1);
-      if(!rear)throw primaryError;
-      await scanner.start(rear.id,config,onSuccess,()=>{});
+      // Reintentar con las restricciones mínimas sin forzar resolución.
+      try{await scanner.start({facingMode:'environment'},{fps:20,disableFlip:true},onSuccess,()=>{});}
+      catch(_e){
+        if(!active||cycle!==myCycle)return;
+        const devices=await Html5Qrcode.getCameras().catch(()=>[]);
+        const rear=devices.find(d=>/back|rear|environment|trasera|posterior/i.test(d.label))||devices.at(-1);
+        if(!rear)throw primaryError;
+        await scanner.start(rear.id,{fps:20,disableFlip:true},onSuccess,()=>{});
+      }
     }
     if(!active||myCycle!==cycle)return;
-    if(!busy&&!trackedCode)notice('Cámara activa ✓ Escanea productos consecutivamente.');
+    try{
+      const caps=scanner.getRunningTrackCapabilities?.()||{};
+      if(Array.isArray(caps.focusMode)&&caps.focusMode.includes('continuous'))
+        void scanner.applyVideoConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
+    }catch(_e){}
+    if(!busy&&!trackedCode)notice('Cámara activa ✓ Centra el QR pequeño en el recuadro. Escanea productos consecutivamente.');
   }
   function requireTransferDirection(){
     const direction=$('transferDirection');
@@ -323,6 +412,7 @@
     overlay.classList.add('mx-open');active=true;
     const myCycle=++cycle;
     trackedCode='';$('mxScanManual').value='';$('mxScanRepeat').disabled=true;
+    scanCount=0;scanPieces=0;$('mxScanCount').textContent='0 lecturas agregadas · 0 pzs';$('mxScanLast').textContent='';resetFeedback();
     notice('Preparando lector de códigos y cámara…');
     if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){
       notice('Para escanear necesitas abrir este visor en HTTPS y permitir la cámara. También puedes buscar la clave manualmente o leer una fotografía.');
