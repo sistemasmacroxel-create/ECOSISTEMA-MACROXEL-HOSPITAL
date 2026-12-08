@@ -1144,6 +1144,7 @@ body.mx-auth-blue-flash-v167::after{content:"";position:fixed;inset:0;z-index:21
 </div>
 </div>
 </div>
+<div id="transferDeliveryStatus" role="status" aria-live="polite" style="font-size:13px;font-weight:700;color:#166534;overflow-wrap:anywhere"></div>
 <div class="status" id="transferInventoryStatus">Abre esta pestaña para usar el CPM local y consultar existencias.</div>
 <div class="transfer-results" id="transferResults">
 <div class="empty">Sin resultados.</div>
@@ -1798,14 +1799,17 @@ window.mxLocalScopeV139=function(base){
   
 async function mxTrBumpVersion(path){const p=String(path||'');const key=p.includes('viewer_licenses')?'activations':(p.includes('transfer_')||p.includes('inventory_count_'))?'transfers':p.includes('pharmacy_orders')?'pharmacy_orders':'';if(!key)return;try{const c=getCfg(),v=Math.max(Date.now(),Number(localStorage.getItem('mx_tr_sync_'+key)||0)+1);localStorage.setItem('mx_tr_sync_'+key,String(v));await fetch(restUrl(`/sync_versions/${encodeURIComponent(c.branch)}/${key}`,false),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({v,updatedAt:new Date().toISOString()})})}catch(_e){}}
 
-  async function putJson(path,data){
+  async function putJson(path,data,{fastTransferAck=false}={}){
     const p=String(path||'');
     if(!window.__mxViewerLicensed&&!/^\/viewer_license(?:s|_history)(?:\/|$)/.test(p))throw new Error('Aplicación pendiente de activación');
     try{
       const r=await fetch(restUrl(path,false),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
       if(!r.ok)throw new Error('Firebase HTTP '+r.status);
       if(window.__mxViewerLicensed)setFirebaseStatus(true,'Conectado');
-      await mxTrBumpVersion(path);
+      // El HTTP 2xx del PUT confirma la escritura. Notificar al principal
+      // inmediatamente, sin bloquear la interfaz de Transferencias.
+      if(fastTransferAck&&/^\/transfer_requests\//.test(p))void mxTrBumpVersion(path);
+      else await mxTrBumpVersion(path);
       return true;
     }catch(e){
       if(window.__mxViewerLicensed)setFirebaseStatus(false,'Sin conexión');
@@ -2369,7 +2373,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     return true;
   }
   const cfg=()=>window.mxViewerGetCfg?window.mxViewerGetCfg():{db:'',branch:'HGAM'};
-  const fetchJson=path=>window.mxViewerFetchJson(path),putJson=(path,data)=>window.mxViewerPutJson(path,data);
+  const fetchJson=path=>window.mxViewerFetchJson(path),putJson=(path,data,options)=>window.mxViewerPutJson(path,data,options);
   const HISTORY_DAYS=8,HISTORY_DAY_MS=86400000;
   function historyCutoff(){const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-(HISTORY_DAYS-1));return d.getTime();}
   function historyStamp(row={}){for(const v of [row.createdAt,row.updatedAt,row.appliedAt,row.completedAt,row.fecha]){const t=Date.parse(txt(v));if(Number.isFinite(t))return t;}return Date.now();}
@@ -2662,7 +2666,6 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     const eligible=direct?.length?direct:products.filter(p=>digits(p.clave).slice(-6)===base);
     if(eligible.length!==1)return{ok:false,message:eligible.length?'Clave CPM ambigua; revisa la presentación.':'No se encontró la clave CPM en el inventario disponible.'};
     const product=eligible[0];
-    if(d.code==='A2E'&&requiresManualAmpChoice(product))return{ok:false,message:'Esta presentación puede estar registrada en cajas. Selecciona el lote y confirma el fraccionamiento manualmente.'};
     let lots=[];
     try{lots=await transferLotsFast(product);}catch(e){return{ok:false,message:'No se pudieron consultar los lotes: '+(e?.message||e)}}
     const normalized=(v)=>norm(v).replace(/\s+/g,'');
@@ -2694,6 +2697,11 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     const row=Object.assign({},candidates[0],{clave:product.clave,descripcion:product.descripcion||candidates[0].descripcion});
     const rawQty=txt(scanned.pzs),qty=rawQty===''?1:Number(rawQty);
     if(!Number.isSafeInteger(qty)||qty<1)return{ok:false,message:'Las piezas en el código deben ser un número entero mayor a cero.'};
+    // Una etiqueta completa aporta lote, caducidad y piezas. Transferir en
+    // unidades registradas, sin inferir factores de conversión por descripción.
+    const completeLabel=!!askedLot&&!!askedCad&&!!rawQty;
+    if(d.code==='A2E'&&row.ampNormalized!==true&&requiresManualAmpChoice(product)&&!completeLabel)
+      return{ok:false,message:'Esta presentación puede estar registrada en cajas. Usa el QR completo (clave, lote, caducidad y piezas) o confirma el fraccionamiento manualmente.'};
     const key=cartKey(row),prior=cart.find(x=>cartKey(x)===key);if(prior?.ampPacking?.enabled)return{ok:false,message:'Lote con fraccionamiento: elimínalo para cambiar las cantidades.'};
     const newQty=(prior?num(prior.pzs):0)+qty;
     const plan=manualTransferPlan(row,newQty);
@@ -2796,10 +2804,11 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
       const rev=Math.floor(num(remote.revision||remote.retryCount)),wanted=Math.floor(num(request.revision||request.retryCount));
       if(!(request.sameFolioCorrection===true&&norm(remote.status)==='REJECTED'&&wanted>rev))return remote;
     }
-    await putJson(path,request);
-    remote=await fetchJson(path);
-    if(!remote||txt(remote.id)!==txt(request.id))throw new Error('Firebase no confirmó la recepción. Se conservará el mismo identificador para reintentar.');
-    return remote;
+    // Mantener la consulta previa contra duplicados, eliminar el GET posterior
+    // al PUT exitoso: Firebase ya confirmó la recepción por HTTP.
+    const acknowledged=await putJson(path,request,{fastTransferAck:true});
+    if(acknowledged!==true)throw new Error('Firebase no confirmó la recepción. Se conservará el mismo identificador para reintentar.');
+    return request;
   }
   async function finishPending(request){
     const remote=await sendPendingOnce(request);
@@ -2807,7 +2816,9 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     updateHistory(entry);inflightClear();
     cart=[];reviewContext=null;selectedItem=null;transferSearchSelectArmed=false;
     if($('transferQ'))$('transferQ').value='';renderResults();renderCart();setTransferCartOpen(false,{focusSearch:true});
-    setStatus(norm(remote.status)==='APPLIED'?`Transferencia ya aplicada: ${remote.folio||request.requestFolio}. No se duplicó.`:norm(remote.status)==='REJECTED'?`Transferencia rechazada: ${remote.message||'Revisa el historial.'}`:`Transferencia confirmada: ${request.requestFolio}. El Sistema Principal la validará.`,norm(remote.status)==='REJECTED'?'bad':'ok');
+    const sentMessage=norm(remote.status)==='APPLIED'?`Transferencia ya aplicada: ${remote.folio||request.requestFolio}. No se duplicó.`:norm(remote.status)==='REJECTED'?`Transferencia rechazada: ${remote.message||'Revisa el historial.'}`:`Solicitud recibida: ${request.requestFolio}. Pendiente de aplicación por el Sistema Principal.`;
+    setStatus(sentMessage,norm(remote.status)==='REJECTED'?'bad':'ok');
+    if($('transferDeliveryStatus')){$('transferDeliveryStatus').textContent=sentMessage;$('transferDeliveryStatus').style.color=norm(remote.status)==='REJECTED'?'#991b1b':'#166534';}
     if(norm(remote.status)==='APPLIED'){
       loaded=false;window.dispatchEvent(new CustomEvent('mx-transfer-applied',{detail:remote}));
       loadLots(true).catch(e=>setStatus('Transferencia aplicada. No se pudieron verificar las existencias nuevas: '+(e?.message||e),'bad'));
@@ -2907,8 +2918,8 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
     if(responseWatchers.has(id))return;responseWatchers.add(id);
     const c=cfg();
     try{
-      for(let i=0;i<40;i++){
-        await new Promise(r=>setTimeout(r,i===0?250:500));
+      for(let i=0;i<60;i++){
+        await new Promise(r=>setTimeout(r,i===0?100:i<10?350:850));
         const response=await fetchJson('/transfer_responses/'+encodeURIComponent(c.branch)+'/'+encodeURIComponent(id)).catch(()=>null);
         if(response?.status){
           const old=loadHistory().find(x=>x.id===id)||{id};
@@ -2922,7 +2933,14 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
             // sumar/restar localmente sobre datos viejos o sobre una clave con varios lotes.
             setTimeout(()=>{if(!$('transferView')?.classList.contains('mx-hidden'))loadLots(true).then(()=>setStatus(`Transferencia aplicada: ${response.folio||old.requestFolio}. Existencias actualizadas.`,'ok')).catch(e=>setStatus(`Transferencia aplicada, pero no se pudo refrescar la vista: ${e.message||e}`,'bad'));},180);
           }else if(norm(response.status)==='REJECTED')setStatus(response.message||'La transferencia fue rechazada.','bad');
-          return;
+          const state=norm(response.status);
+          if(state==='APPLIED'||state==='REJECTED'){
+            const delivery=$('transferDeliveryStatus');
+            if(delivery){delivery.style.color=state==='REJECTED'?'#991b1b':'#166534';delivery.textContent=state==='APPLIED'?`Transferencia aplicada: ${response.folio||old.requestFolio||id}.`:`Transferencia rechazada: ${response.message||old.requestFolio||id}.`;}
+            return;
+          }
+          // PROCESSING/PENDING no son respuesta definitiva; seguir observando.
+
         }
       }
     }finally{responseWatchers.delete(id);}
