@@ -98,27 +98,60 @@
     if(/^\d{1,3}$/.test(d))variants.add(d.padStart(4,'0')+'.00');
     return variants;
   }
+  // Indices construidos una sola vez por fotografia: evitan recorrer CPM y todos los lotes al escanear.
+  let cpmSource=null,cpmIndex=new Map(),barcodeSource=null,barcodeIndex=new Map(),fullLotsPromise=null;
+  function addIndex(map,key,value){
+    const k=clean(key).toUpperCase();if(!k)return;
+    let bucket=map.get(k);if(!bucket){bucket=[];map.set(k,bucket);}
+    if(!bucket.includes(value))bucket.push(value);
+  }
+  function cpmMatches(source,candidates,numeric){
+    if(cpmSource!==source){
+      cpmSource=source;cpmIndex=new Map();
+      for(const p of source){
+        const key=clean(p?.clave).toUpperCase(),short=key.slice(-7);
+        if(!key)continue;
+        for(const k of [key,short,onlyDigits(key),onlyDigits(short)])addIndex(cpmIndex,k,p);
+      }
+    }
+    const matches=new Set();
+    for(const k of [...candidates,numeric])for(const p of cpmIndex.get(clean(k).toUpperCase())||[])matches.add(p);
+    return [...matches];
+  }
+  function indexBarcodes(rows){
+    if(barcodeSource===rows)return;
+    barcodeSource=rows;barcodeIndex=new Map();
+    for(const r of Array.isArray(rows)?rows:[]){
+      for(const code of [r?.codigo_barras,r?.codigoBarras,r?.barcode,r?.singleLot?.codigo_barras,r?.singleLot?.codigoBarras,r?.singleLot?.barcode])addIndex(barcodeIndex,code,r);
+    }
+  }
+  function matchBarcode(raw,rows){
+    indexBarcodes(rows);
+    const found=barcodeIndex.get(clean(raw).toUpperCase())||[];
+    return [...new Set(found.map(r=>clean(r.clave)).filter(Boolean))];
+  }
   async function resolveCode(value){
     const raw=clean(value);
     if(!raw)return null;
-    const normal=raw.toUpperCase(),numeric=onlyDigits(raw),codes=keyCandidates(raw);
+    const numeric=onlyDigits(raw),codes=keyCandidates(raw);
     const cpm=Array.isArray(window.MX_DEFAULT_CPM)?window.MX_DEFAULT_CPM:[];
-    const found=cpm.filter(p=>{const key=clean(p.clave).toUpperCase(),short=key.slice(-7);return codes.has(key)||codes.has(short)||short.replace(/\D/g,'')===numeric||key.replace(/\D/g,'')===numeric;});
+    const found=cpmMatches(cpm,codes,numeric);
     if(found.length===1)return{key:found[0].clave,barcode:'',candidateCount:1};
     if(found.length>1)return{key:raw,barcode:'',candidateCount:found.length};
     const hub=window.mxSharedInventoryHub;
     try{
-      let lots=hub?.localStocks?.()?.items||[];
-      let byBarcode=lots.filter(r=>[r.codigo_barras,r.codigoBarras,r.barcode].some(x=>clean(x)===raw));
-      if(!byBarcode.length&&typeof hub?.allLotsRows==='function'){
-        lots=await hub.allLotsRows(false);
-        byBarcode=(Array.isArray(lots)?lots:[]).filter(r=>[r.codigo_barras,r.codigoBarras,r.barcode].some(x=>clean(x)===raw));
+      const local=hub?.localStocks?.()?.items||[];
+      let keys=matchBarcode(raw,local);
+      if(!keys.length)keys=matchBarcode(raw,hub?.lastLotsRows||[]);
+      // Las claves CPM breves se resuelven localmente, sin descargar todos los lotes.
+      // Una EAN/UPC desconocida si necesita consultar el indice completo.
+      if(!keys.length&&numeric.length>=8&&typeof hub?.allLotsRows==='function'){
+        if(!fullLotsPromise)fullLotsPromise=hub.allLotsRows(false).finally(()=>{fullLotsPromise=null});
+        const rows=await fullLotsPromise;
+        keys=matchBarcode(raw,Array.isArray(rows)?rows:[]);
       }
-      if(byBarcode.length){
-        const keys=[...new Set(byBarcode.map(r=>clean(r.clave)).filter(Boolean))];
-        if(keys.length===1)return{key:keys[0],barcode:raw,candidateCount:1};
-        return{key:raw,barcode:raw,candidateCount:keys.length};
-      }
+      if(keys.length===1)return{key:keys[0],barcode:raw,candidateCount:1};
+      if(keys.length>1)return{key:raw,barcode:raw,candidateCount:keys.length};
     }catch(_e){}
     return{key:raw,barcode:'',candidateCount:0};
   }
