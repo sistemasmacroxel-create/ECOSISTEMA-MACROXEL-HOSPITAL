@@ -109,6 +109,7 @@ function table(){
  $('mxInvQrRows').innerHTML=rows.slice(-120).reverse().map(([id,r])=>'<tr><td>'+escape(r.clave)+'</td><td>'+escape(r.lote)+'</td><td>'+escape(r.caducidad)+'</td><td><input data-mx-qty="'+escape(id)+'" type="number" min="0" step="1" value="'+r.contado+'" style="width:75px"></td><td><button type="button" data-mx-remove="'+escape(id)+'" aria-label="Quitar lote del conteo" style="background:#aa2e32;color:#fff">Eliminar</button></td></tr>').join('')||'<tr><td colspan="5">Sin escaneos</td></tr>';
  $('mxInvQrMissing').textContent=count.size?'Sin escanear en ALMACÉN: '+missing.length+' lotes. Excluidos por Estantes o ubicación no confirmada: '+unclassified+'. Ninguno se pondrá en cero sin confirmación.':'No hay conteo activo. Escanea un QR para iniciar un inventario nuevo.';
   const pending=getPending(),resend=$('mxInvQrSendPending');if(resend)resend.hidden=!pending||!!pending.sent;
+  showCountReportButton();
   // Solo mostrar Cancelar inventario cuando existan lotes escaneados o un borrador pendiente.
   const cancelBtn=$('mxInvQrCancelInventory');if(cancelBtn)cancelBtn.hidden=!(count.size>0||!!pending?.request?.items?.length);
 }
@@ -148,6 +149,111 @@ function exportCsv(data,name){
  const u=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
  const a=document.createElement('a');a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),5000);
 }
+
+// Reporte local de conteo físico; no incluye las bajas automáticas de no escaneados.
+const reportStorage='mx-hps-conteo-qr-ultimo-pdf-v1';
+let recentReport=null;
+function reportKey(branch){return reportStorage+'::'+key(branch)}
+function makeCountReport(req){
+ const rows=(req.items||[]).filter(r=>!r.autoZeroUncounted).map(r=>({
+  clave:String(r.clave??''),descripcion:String(r.descripcion??''),lote:String(r.lote??''),
+  caducidad:String(r.caducidad??''),contado:qty(r.almacenNuevo)
+ }));
+ return {id:String(req.id),branch:key(req.branch||getBranch()),date:req.createdAt,operator:String(req.createdBy||''),rows};
+}
+function lastCountReport(){
+ const branch=getBranch();if(!branch)return null;
+ if(recentReport?.branch===key(branch))return recentReport;
+ try{const r=JSON.parse(localStorage.getItem(reportKey(branch))||'null');return r?.branch===key(branch)&&Array.isArray(r.rows)&&r.rows.length?r:null}catch(_e){return null}
+}
+function rememberCountReport(req){
+ const r=makeCountReport(req);recentReport=r;
+ try{localStorage.setItem(reportKey(r.branch),JSON.stringify(r))}catch(e){console.warn('[MX QR] No se pudo conservar el último PDF en almacenamiento local',e)}
+ return r;
+}
+// Fuente Helvetica/WinAnsi. Se usan escapes octales ASCII para que xref y Length sean exactos.
+function countPdfText(value){
+ return '('+Array.from(String(value??'').replace(/[\r\n\t]+/g,' ')).map(c=>{
+  const n=c.codePointAt(0);
+  if(c==='\\'||c==='('||c===')')return '\\'+c;
+  if(n>=32&&n<=126)return c;
+  if(n>=160&&n<=255)return '\\'+n.toString(8).padStart(3,'0');
+  const extra={'€':128,'–':150,'—':151,'‘':145,'’':146,'“':147,'”':148,'…':133};
+  return extra[c]?'\\'+extra[c].toString(8).padStart(3,'0'):'?';
+ }).join('')+')';
+}
+function countPdfWrap(value,width){
+ const v=String(value??'').replace(/\s+/g,' ').trim()||'-',out=[];let line='';
+ for(let word of v.split(' ')){
+  while(word.length>width){if(line){out.push(line);line=''}out.push(word.slice(0,width));word=word.slice(width)}
+  if(!word)continue;
+  if(line&&line.length+1+word.length>width){out.push(line);line=''}
+  line+=(line?' ':'')+word;
+ }
+ if(line)out.push(line);return out.length?out:['-'];
+}
+function buildCountPdf(report){
+ const W=792,H=612,rows=report.rows,pages=[];let cmds=[],y=0;
+ const t=(x,y,v,size=9,bold=false)=>cmds.push('BT /'+(bold?'F2':'F1')+' '+size+' Tf 1 0 0 1 '+x+' '+y+' Tm '+countPdfText(v)+' Tj ET');
+ const line=(x1,y1,x2,y2)=>cmds.push('0.78 0.83 0.86 RG 0.5 w '+x1+' '+y1+' m '+x2+' '+y2+' l S');
+ const total=rows.reduce((a,r)=>a+qty(r.contado),0);
+ const date=new Date(report.date);const dateLabel=Number.isNaN(date.getTime())?String(report.date||''):date.toLocaleString('es-MX');
+ function header(){
+  cmds=[];cmds.push('0.07 0.22 0.34 rg 24 535 744 55 re f','1 1 1 rg');
+  t(35,568,'MACROXEL HPS | INVENTARIO QR - ALMACÉN',18,true);
+  t(35,548,'Listado de conteo físico por clave, lote y caducidad',11);
+  cmds.push('0.10 0.17 0.22 rg');t(25,519,'Folio: '+report.id,9,true);t(25,504,'Fecha: '+dateLabel+' | Usuario: '+report.operator,9);
+  t(25,488,'Lotes escaneados: '+rows.length+' | Piezas contadas: '+total,10,true);
+  t(25,474,'Solo lotes escaneados. No acredita la aplicación de ajustes en el Sistema Principal.',9);
+  cmds.push('0.91 0.94 0.96 rg 24 441 744 23 re f','0.10 0.17 0.22 rg');
+  [[30,'Núm.'],[65,'Clave'],[165,'Producto / descripción'],[426,'Lote'],[553,'Caducidad'],[648,'Pzs.'],[707,'Revisado']].forEach(([x,v])=>t(x,449,v,9,true));y=441;
+ }
+ function finish(){pages.push(cmds.join('\n'))}
+ header();
+ rows.forEach((r,i)=>{
+  const fields=[countPdfWrap(r.clave,16),countPdfWrap(r.descripcion,45),countPdfWrap(r.lote,20),countPdfWrap(r.caducidad,15),countPdfWrap(String(r.contado),9)];
+  const n=Math.max(...fields.map(x=>x.length));
+  // Dividir descripciones largas sin truncar ningún registro y repetir encabezado.
+  let offset=0;
+  while(offset<n){
+   if(y-26<44){finish();header()}
+   const take=Math.min(n-offset,Math.max(1,Math.floor((y-44-8)/12))),h=take*12+8,base=y-14;
+   if(i%2===1)cmds.push('0.97 0.98 0.99 rg 24 '+(y-h)+' 744 '+h+' re f');
+   cmds.push('0.10 0.17 0.22 rg');
+   t(30,base,offset?'':String(i+1),9);
+   [65,165,426,553,648].forEach((x,k)=>fields[k].slice(offset,offset+take).forEach((v,j)=>t(x,base-12*j,v,9,k===4)));
+   if(!offset)cmds.push('0.36 0.42 0.47 RG 0.7 w 728 '+(base-2)+' 10 10 re S');
+   line(24,y-h,768,y-h);y-=h;offset+=take;
+  }
+ });
+ finish();
+ const objs=['<< /Type /Catalog /Pages 2 0 R >>','','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'];
+ const ids=[];
+ pages.forEach((body,i)=>{
+  const pageId=objs.length+1,streamId=pageId+1;ids.push(pageId+' 0 R');
+  const content=body+'\n0.10 0.17 0.22 rg BT /F1 9 Tf 1 0 0 1 25 25 Tm '+countPdfText('Control físico de almacén | Página '+(i+1)+' de '+pages.length)+' Tj ET\n';
+  objs.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+W+' '+H+'] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents '+streamId+' 0 R >>');
+  objs.push('<< /Length '+content.length+' >>\nstream\n'+content+'endstream');
+ });
+ objs[1]='<< /Type /Pages /Count '+pages.length+' /Kids ['+ids.join(' ')+'] >>';
+ let pdf='%PDF-1.4\n',offsets=[0];
+ objs.forEach((o,i)=>{offsets.push(pdf.length);pdf+=(i+1)+' 0 obj\n'+o+'\nendobj\n'});
+ const xref=pdf.length;pdf+='xref\n0 '+(objs.length+1)+'\n0000000000 65535 f \n';
+ for(let i=1;i<offsets.length;i++)pdf+=String(offsets[i]).padStart(10,'0')+' 00000 n \n';
+ pdf+='trailer\n<< /Size '+(objs.length+1)+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+ return pdf;
+}
+function downloadCountPdf(report){
+ if(!report?.rows?.length)throw Error('No hay lotes escaneados para el PDF.');
+ const blob=new Blob([buildCountPdf(report)],{type:'application/pdf'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+ a.href=url;a.download='CONTEO_QR_ALMACEN_'+String(report.id).replace(/[^a-z0-9_-]/gi,'_')+'.pdf';
+ document.body.appendChild(a);
+ try{a.click()}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
+}
+function showCountReportButton(){
+ const b=$('mxInvQrLastPdf');if(b)b.hidden=!lastCountReport();
+}
+
 function finalize(){
  if(!count.size)return notify('Escanea por lo menos un producto.');
  if(sending||finishing)return notify('El conteo está en proceso.');
@@ -194,15 +300,17 @@ async function buildRequest(mode){
  const req={id,status:'pending',estado:'PENDIENTE_VALIDACION',source:'VISOR_CENTRAL_INVENTARIO_QR_ALMACEN',branch,systemId:branch,inventoryMode:'almacen',inventoryModeLabel:'Inventario QR · Almacén',createdAt:now.toISOString(),createdAtMs:now.getTime(),createdBy:activeOperator(),totalProductos:items.length,items,viewerVersion:'1.0.321',uncountedPolicy:mode==='eliminar'?'zero':'keep',uncountedZeroed:mode==='eliminar'?unscannedWarehouse().length:0,snapshotAt:warehouseSnapshotAt,countSessionId:session,reason:'Conteo físico QR de almacén',untouchedPolicy:mode==='eliminar'?'ZERO_ONLY_VERIFIED_WAREHOUSE':'KEEP_EXISTING',untouchedProducts:mode==='eliminar'?0:unscannedWarehouse().length};
  return req;
 }
-async function resetAfterConfirmedSend(req){
+async function resetAfterConfirmedSend(req,autoPdf=false){
+ const report=rememberCountReport(req);let pdfMessage='';
+ if(autoPdf){try{downloadCountPdf(report);pdfMessage=' PDF generado; puedes volver a descargarlo.'}catch(e){pdfMessage=' PDF no descargado. Usa Descargar último PDF.';console.warn('[MX QR] PDF:',e)}}
  // Nunca borrar si no se comprobó la recepción del mismo folio remoto.
  await stop();count.clear();stock=[];unclassified=0;stockVerified=false;reviewSignature='';last='';lastAt=0;processing=false;
- try{localStorage.removeItem(storage);localStorage.removeItem(pendingStorage)}catch(_){}
+ clearDraftBackups();
  $('mxInvQrCamera').textContent='📷 Activar cámara';closeFinal();table();
  notify('✓ Conteo '+req.id+' ENVIADO, recibido y registros locales LIMPIADOS. Actualizando inventario para un conteo nuevo…');
  try{await loadStock()}catch(_e){}
  table();
- notify('✓ Conteo '+req.id+' ENVIADO y registros locales LIMPIADOS. Listo para empezar otro conteo. Los ajustes aún requieren VALIDACIÓN en Sistema Principal.');
+ notify('✓ Conteo '+req.id+' ENVIADO y registros locales LIMPIADOS. Listo para empezar otro conteo. Los ajustes aún requieren VALIDACIÓN en Sistema Principal.'+pdfMessage);
 }
 async function sendPending(){
  const p=getPending();if(!p?.request?.items?.length){notify('No hay conteo guardado pendiente.');return false}
@@ -219,7 +327,7 @@ async function sendPending(){
    const check=await window.mxViewerFetchJson(path);
    if(!check||String(check.id)!==String(req.id)||!Array.isArray(check.items)||check.items.length!==req.items.length)throw Error('No hay confirmación íntegra del conteo en Firebase.');
    setPending({request:req,sent:true,sentAt:new Date().toISOString()});
-   await resetAfterConfirmedSend(req);return true;
+   await resetAfterConfirmedSend(req,true);return true;
  }catch(e){setPending({request:req,sent:false});notify('No se confirmó el envío, los escaneos NO se borraron. Reintenta con Enviar conteo guardado: '+(e?.message||e));return false}
  finally{sending=false}
 }
@@ -244,9 +352,9 @@ function open(){
  loadStock().then(()=>{table();notify('Conteo listo: los lotes en cero pueden registrarse. Estantes permanece intacto.');}).catch(e=>{table();notify('Conteo local disponible sin conexión. '+(e?.message||e));});
 }
 function init(){
- const style=document.createElement('style');style.textContent='#mxInvQrFlash{position:fixed;inset:0;z-index:2147483600;background:rgba(41,220,125,.55);opacity:0;pointer-events:none}#mxInvQrFlash.mx-inv-flash-on{animation:mxInvQrFlash .45s ease-out forwards}@keyframes mxInvQrFlash{0%{opacity:0}20%{opacity:1}100%{opacity:0}}#mxInvQrCancelInventory{background:#ad3333!important}#mxInvQrCancelInventory[hidden]{display:none!important}'+'#mxInvQrOverlay[hidden],#mxInvQrFinal[hidden]{display:none!important}#mxInvQrOverlay{position:fixed;inset:0;z-index:2147483000;background:#102b38eb;padding:14px;overflow:auto}#mxInvQrPanel{background:#fff;color:#173846;border-radius:15px;max-width:700px;margin:auto;padding:18px}#mxInvQrPanel button{padding:10px 14px;border-radius:8px;border:0;background:#0c5363;color:white;font-weight:700;cursor:pointer;margin:3px}#mxInvQrRows td,#mxInvQrPanel th{border-bottom:1px solid #dbe5e8;padding:6px;text-align:left}#mxInvQrFinal{border:2px solid #ad6a19;padding:15px;background:#fff9e8;border-radius:12px;margin-top:12px}#mxInvQrReader{max-width:430px;margin:auto}';document.head.appendChild(style);
+ const style=document.createElement('style');style.textContent='#mxInvQrFlash{position:fixed;inset:0;z-index:2147483600;background:rgba(41,220,125,.55);opacity:0;pointer-events:none}#mxInvQrFlash.mx-inv-flash-on{animation:mxInvQrFlash .45s ease-out forwards}@keyframes mxInvQrFlash{0%{opacity:0}20%{opacity:1}100%{opacity:0}}#mxInvQrCancelInventory{background:#ad3333!important}#mxInvQrCancelInventory[hidden],#mxInvQrLastPdf[hidden]{display:none!important}'+'#mxInvQrOverlay[hidden],#mxInvQrFinal[hidden]{display:none!important}#mxInvQrOverlay{position:fixed;inset:0;z-index:2147483000;background:#102b38eb;padding:14px;overflow:auto}#mxInvQrPanel{background:#fff;color:#173846;border-radius:15px;max-width:700px;margin:auto;padding:18px}#mxInvQrPanel button{padding:10px 14px;border-radius:8px;border:0;background:#0c5363;color:white;font-weight:700;cursor:pointer;margin:3px}#mxInvQrRows td,#mxInvQrPanel th{border-bottom:1px solid #dbe5e8;padding:6px;text-align:left}#mxInvQrFinal{border:2px solid #ad6a19;padding:15px;background:#fff9e8;border-radius:12px;margin-top:12px}#mxInvQrReader{max-width:430px;margin:auto}';document.head.appendChild(style);
  root=document.createElement('div');root.id='mxInvQrOverlay';root.hidden=true;
- root.innerHTML='<div id="mxInvQrFlash" aria-hidden="true"></div><div id="mxInvQrPanel"><h2>📦 Inventario QR · Almacén</h2><p>Conteo independiente. Nada se elimina automáticamente.</p><button id="mxInvQrCamera">📷 Activar cámara</button><button id="mxInvQrClose">Cerrar</button><button id="mxInvQrCancelInventory" type="button" hidden>Cancelar inventario</button><div id="mxInvQrReader"></div><p id="mxInvQrStatus" role="status"></p><strong id="mxInvQrSummary"></strong><div style="max-height:35vh;overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th>Clave</th><th>Lote</th><th>Caducidad</th><th>Contadas</th><th>Acción</th></tr></thead><tbody id="mxInvQrRows"></tbody></table></div><p id="mxInvQrMissing"></p><button id="mxInvQrFinish">Finalizar conteo</button><button id="mxInvQrSendPending" type="button">📤 Enviar conteo guardado</button><div id="mxInvQrFinal" hidden><h3>Productos no escaneados</h3><p id="mxInvQrFinalSummary"></p><button id="mxInvQrKeep">✅ CONSERVAR cantidades</button><button id="mxInvQrDelete">⚠️ PONER EN CERO (ALMACÉN)</button><button id="mxInvQrCancel">Volver sin enviar</button><p id="mxInvQrFinalNote"></p><p>Elige una opción para enviar. Tras confirmarse su recepción, se limpia el conteo local. La aplicación de ajustes requiere VALIDACIÓN del Sistema Principal.</p></div></div>';
+ root.innerHTML='<div id="mxInvQrFlash" aria-hidden="true"></div><div id="mxInvQrPanel"><h2>📦 Inventario QR · Almacén</h2><p>Conteo independiente. Nada se elimina automáticamente.</p><button id="mxInvQrCamera">📷 Activar cámara</button><button id="mxInvQrClose">Cerrar</button><button id="mxInvQrCancelInventory" type="button" hidden>Cancelar inventario</button><div id="mxInvQrReader"></div><p id="mxInvQrStatus" role="status"></p><strong id="mxInvQrSummary"></strong><div style="max-height:35vh;overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th>Clave</th><th>Lote</th><th>Caducidad</th><th>Contadas</th><th>Acción</th></tr></thead><tbody id="mxInvQrRows"></tbody></table></div><p id="mxInvQrMissing"></p><button id="mxInvQrFinish">Finalizar conteo</button><button id="mxInvQrLastPdf" type="button" hidden>📄 Descargar último PDF</button><button id="mxInvQrSendPending" type="button">📤 Enviar conteo guardado</button><div id="mxInvQrFinal" hidden><h3>Productos no escaneados</h3><p id="mxInvQrFinalSummary"></p><button id="mxInvQrKeep">✅ CONSERVAR cantidades</button><button id="mxInvQrDelete">⚠️ PONER EN CERO (ALMACÉN)</button><button id="mxInvQrCancel">Volver sin enviar</button><p id="mxInvQrFinalNote"></p><p>Elige una opción para enviar. Tras confirmarse su recepción, se descarga el PDF de los lotes escaneados y se limpia el conteo local. La aplicación de ajustes requiere VALIDACIÓN del Sistema Principal.</p></div></div>';
  document.body.appendChild(root);restore();
  $('mxInvQrCamera').onclick=()=>void camera();
  $('mxInvQrClose').onclick=()=>{void stop();root.hidden=true;};
@@ -254,6 +362,7 @@ function init(){
  window.addEventListener('pagehide',()=>{if(count.size)save();});
  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&count.size)save();});
  $('mxInvQrSendPending').onclick=()=>void sendPending();
+ $('mxInvQrLastPdf').onclick=()=>{try{const report=lastCountReport();downloadCountPdf(report);notify('PDF de conteo generado: '+report.id)}catch(e){notify(e?.message||String(e))}};
  $('mxInvQrFinish').onclick=finalize;$('mxInvQrKeep').onclick=()=>end('conservar');$('mxInvQrDelete').onclick=()=>end('eliminar');$('mxInvQrCancel').onclick=closeFinal;
  $('mxInvQrRows').addEventListener('click',e=>{
    const button=e.target.closest('button[data-mx-remove]');
