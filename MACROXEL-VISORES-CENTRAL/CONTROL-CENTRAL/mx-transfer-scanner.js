@@ -1,4 +1,4 @@
-/* Macroxel Control Central - camara de transferencias, extension v1.
+/* Macroxel Control Central - camara de transferencias, extension v2: escaneo continuo.
    No modifica inventarios: utiliza el carrito y validacion existentes. */
 (function(){
   'use strict';
@@ -6,7 +6,8 @@
   window.__mxTransferCameraV1=true;
   const $=id=>document.getElementById(id);
   let overlay=null,status=null,html5Scanner=null,starting=null,scannerSupported=false;
-  let active=false,busy=false,cycle=0,torch=false,trackedCode='';
+  let active=false,busy=false,cycle=0,torch=false,trackedCode='',photoBusy=false;
+  let stopping=Promise.resolve();
   const clean=s=>String(s==null?'':s).trim().replace(/\s+/g,'');
   const onlyDigits=s=>clean(s).replace(/\D/g,'');
   function notice(message){if(status)status.textContent=message;}
@@ -21,6 +22,7 @@
       '#mxScanReader video{width:100%!important;max-height:55vh!important;object-fit:contain!important}' +
       '#mxScanReader img{display:none!important}' +
       '#mxScanPhoto{display:none}' +
+      '#mxScanPhotoReader{position:fixed;left:-10000px;top:0;width:320px;pointer-events:none}' +
       '#mxScanBox button{min-height:42px;padding:9px 13px;border:0;border-radius:8px;font-weight:800;cursor:pointer}' +
       '#mxScanBox .mx-scan-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin:12px 0}' +
       '#mxScanManual{width:100%;min-height:44px;padding:8px;border:1px solid #aebfc7;border-radius:8px;font-size:17px;letter-spacing:.3px}' +
@@ -37,11 +39,11 @@
     overlay.setAttribute('aria-label','Escanear productos para transferencia');
     overlay.innerHTML='<div id="mxScanBox"><div class="mx-scan-heading"><h3 style="margin:4px 0 12px">📷 Escáner de transferencias</h3><button type="button" id="mxScanClose" aria-label="Cerrar cámara">✕</button></div>'+
       '<div id="mxScanReader" aria-label="Vista de cámara escaneando códigos"></div><p id="mxScanStatus" role="status">Preparando cámara...</p>'+
-      '<div class="mx-scan-actions"><button type="button" id="mxScanTorch">🔦 Linterna</button><button type="button" id="mxScanUpload">🖼 Leer foto del código</button><input id="mxScanPhoto" type="file" accept="image/*" /></div>'+
+      '<div class="mx-scan-actions"><button type="button" id="mxScanRepeat" disabled>Repetir código</button><button type="button" id="mxScanTorch">🔦 Linterna</button><button type="button" id="mxScanUpload">🖼 Leer foto del código</button><input id="mxScanPhoto" type="file" accept="image/*" /></div>'+
       '<label for="mxScanManual" style="font-size:12px;font-weight:800">Código manual (si la cámara no reconoce)</label>'+
       '<input id="mxScanManual" autocomplete="off" placeholder="0570.00 o código de barras" />'+
       '<div class="mx-scan-actions"><button type="button" id="mxScanSearch">Buscar producto</button></div>'+
-      '<p style="font-size:11px;color:#607781;margin:0">Al reconocer un producto se abrirá el lote y la cantidad para confirmar su incorporación al carrito. No registra una transferencia automáticamente.</p></div>';
+      '<p style="font-size:11px;color:#607781;margin:0">Escanea un producto tras otro sin cerrar la cámara. Para repetir el mismo código, pulsa Repetir código. Revisa lotes y cantidades en el carrito; no se registra la transferencia hasta finalizar.</p></div>';
     document.body.appendChild(overlay);
     status=$('mxScanStatus');
     $('mxScanClose').addEventListener('click',stop);
@@ -54,21 +56,27 @@
         notice(torch?'Linterna encendida. Apunta al centro del código.':'Linterna apagada.');
       }catch(_e){torch=false;notice('Esta cámara no admite linterna desde el navegador.');}
     });
+    $('mxScanRepeat').addEventListener('click',()=>{
+      if(!active||busy||photoBusy)return;
+      trackedCode='';$('mxScanRepeat').disabled=true;
+      notice('Listo para volver a escanear el mismo código.');
+    });
     $('mxScanUpload').addEventListener('click',()=>{$('mxScanPhoto')?.click();});
     $('mxScanPhoto').addEventListener('change',async(e)=>{
-      const file=e.currentTarget.files?.[0];if(!file)return;
+      const photoInput=e.currentTarget,file=photoInput.files?.[0];
+      if(!file||!active||busy||photoBusy){photoInput.value='';return;}
+      const myCycle=cycle;photoBusy=true;
+      let scanner=null,reader=null;
       try{
         notice('Leyendo fotografía del código...');
-        await releaseCamera();
-        if(!active)return;
-        const ready=await ensureLibrary();
-        if(!ready)throw new Error('No se pudo iniciar el lector local.');
-        const scanner=new Html5Qrcode('mxScanReader',{formatsToSupport:acceptedFormats(),verbose:false});
-        html5Scanner=scanner;
+        if(!await ensureLibrary())throw new Error('No se pudo iniciar el lector local.');
+        if(!active||myCycle!==cycle)return;
+        reader=document.createElement('div');reader.id='mxScanPhotoReader';document.body.appendChild(reader);
+        scanner=new Html5Qrcode(reader.id,{formatsToSupport:acceptedFormats(),verbose:false});
         const result=await scanner.scanFile(file,false);
-        await handleCode(result);
-      }catch(error){notice('No se pudo leer la fotografía. Acerca el código, evita reflejos y vuelve a intentar. '+(error?.message||''));}
-      finally{e.currentTarget.value='';}
+        if(active&&myCycle===cycle)await handleCode(result,true);
+      }catch(error){if(active&&myCycle===cycle)notice('No se pudo leer la fotografía. '+(error?.message||''));}
+      finally{try{await scanner?.clear();}catch(_e){}reader?.remove();photoInput.value='';photoBusy=false;}
     });
       $('mxScanManual').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();handleCode($('mxScanManual').value);}});
     $('mxScanSearch').addEventListener('click',()=>handleCode($('mxScanManual').value));
@@ -84,9 +92,12 @@
     try{await current.clear();}catch(_e){}
   }
   function stop(){
-    active=false;cycle++;busy=false;
+    active=false;cycle++;trackedCode='';
     if(overlay)overlay.classList.remove('mx-open');
-    void releaseCamera();
+    if($('mxScanRepeat'))$('mxScanRepeat').disabled=true;
+    // Serializar el cierre con el arranque anterior.
+    const pending=starting;
+    stopping=stopping.catch(()=>{}).then(async()=>{if(pending)await pending.catch(()=>{});await releaseCamera();});
   }
     function keyCandidates(value){
     const raw=clean(value).toUpperCase();
@@ -163,33 +174,43 @@
     const data=parts.slice(1).map(v=>decodeURIComponent(v));
     return{clave:data[0],lote:data[1],caducidad:data[2],pzs:data[3]};
   }
-  async function handleCode(raw){
-    if(busy||!clean(raw))return;
+  async function handleCode(raw,fromPhoto=false){
+    if(!active||busy||(!fromPhoto&&photoBusy)||!clean(raw))return;
+    const myCycle=cycle;
     busy=true;
+    trackedCode=clean(raw);
+    $('mxScanRepeat').disabled=true;
+    try{$('mxScanManual').blur();}catch(_e){}
     try{
       const structured=decodeLabelQr(raw);
       const resolved=structured?null:await resolveCode(raw);
       const payload=structured||{clave:resolved?.key||'',barcode:resolved?.barcode||'',pzs:1};
       notice('Código leído. Validando lote y piezas con el inventario...');
+      if(!active||myCycle!==cycle)return;
       if(!payload.clave)throw new Error('El código leído no corresponde a una clave CPM.');
       if(!requireTransferDirection())throw new Error('Selecciona el sentido de transferencia antes de agregar productos.');
       if(typeof window.mxTransferScanAdd!=='function')throw new Error('No se cargó el carrito de Transferencias. Actualiza la página.');
       const result=await window.mxTransferScanAdd(payload);
-      stop();
       const st=$('transferInventoryStatus');
       if(st)st.textContent=result?.message||'No se pudo incorporar el código.';
       if(!result?.ok){
         const cartSt=$('transferSendStatus');
         if(cartSt){cartSt.textContent=result?.message||'Código no encontrado.';cartSt.style.color='#991b1b';}
       }
-      $('transferQ').value=payload.clave;
-      $('transferQ').dispatchEvent(new Event('input',{bubbles:true}));
+      // El carrito ya fue actualizado por mxTransferScanAdd; evitar búsquedas redundantes.
+      if(!result?.ok){
+        const q=$('transferQ');if(q){q.value=payload.clave;q.dispatchEvent(new Event('input',{bubbles:true}));}
+      }
+      if(active&&myCycle===cycle){
+        notice((result?.message||'No se pudo incorporar el código.')+' · Escanea otro producto o pulsa Repetir código.');
+        $('mxScanManual').value='';
+      }
     }catch(e){
       const message='No se pudo agregar el escaneo: '+(e?.message||e);
-      stop();
+      if(active&&myCycle===cycle)notice(message+' · Puedes intentar otro código.');
       const st=$('transferInventoryStatus');if(st)st.textContent=message;
       const cartSt=$('transferSendStatus');if(cartSt){cartSt.textContent=message;cartSt.style.color='#991b1b';}
-    }finally{busy=false;}
+    }finally{busy=false;if(active&&myCycle===cycle)$('mxScanRepeat').disabled=false;}
   }
   function acceptedFormats(){
     const f=window.Html5QrcodeSupportedFormats||{};
@@ -223,7 +244,7 @@
     html5Scanner=scanner;
     const config={fps:12,aspectRatio:1.33333};
     const onSuccess=(value)=>{
-      if(!active||myCycle!==cycle||busy||!clean(value))return;
+      if(!active||myCycle!==cycle||busy||photoBusy||!clean(value)||clean(value)===trackedCode)return;
       notice('✓ Código leído: '+value+'. Buscando producto...');
       const input=$('mxScanManual');if(input)input.value=value;
       try{navigator.vibrate?.(100)}catch(_e){}
@@ -239,8 +260,8 @@
       if(!rear)throw primaryError;
       await scanner.start(rear.id,config,onSuccess,()=>{});
     }
-    if(!active||myCycle!==cycle){await releaseCamera();return;}
-    notice('Cámara activa ✓ Apunta al código de barras o QR. Centra el código y deja que enfoque.');
+    if(!active||myCycle!==cycle)return;
+    if(!busy&&!trackedCode)notice('Cámara activa ✓ Escanea productos consecutivamente.');
   }
   function requireTransferDirection(){
     const direction=$('transferDirection');
@@ -297,19 +318,25 @@
   }
   async function startCameraFlow(){
     if(!requireTransferDirection())return;
-    buildUI();stop();overlay.classList.add('mx-open');active=true;
-    const myCycle=cycle;
+    buildUI();
+    if(active)return;
+    overlay.classList.add('mx-open');active=true;
+    const myCycle=++cycle;
+    trackedCode='';$('mxScanManual').value='';$('mxScanRepeat').disabled=true;
     notice('Preparando lector de códigos y cámara…');
     if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){
       notice('Para escanear necesitas abrir este visor en HTTPS y permitir la cámara. También puedes buscar la clave manualmente o leer una fotografía.');
       return;
     }
     try{
+      await stopping;
+      if(!active||myCycle!==cycle)return;
       const ready=await ensureLibrary();
       if(!ready)throw new Error('No se pudo cargar el lector integrado. Actualiza la página y comprueba que html5-qrcode.min.js exista junto al visor.');
       if(!active||myCycle!==cycle)return;
       scannerSupported=true;
-      await startCamera(myCycle);
+      const task=startCamera(myCycle);starting=task;
+      try{await task;}finally{if(starting===task)starting=null;}
     }catch(e){
       if(!active||myCycle!==cycle)return;
       const text=String(e?.message||e);
