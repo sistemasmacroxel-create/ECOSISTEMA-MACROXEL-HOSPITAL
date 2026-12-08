@@ -192,6 +192,17 @@ function countPdfWrap(value,width){
  }
  if(line)out.push(line);return out.length?out:['-'];
 }
+// Descripción corta exclusivamente para el PDF; no altera inventario ni el conteo.
+function countPdfShortName(value){
+ const text=String(value??'').replace(/\s+/g,' ').trim();
+ if(!text)return '-';
+ const first=text.replace(/\s+(?:CADA|CONTIENE|COMPOSICI[ÓO]N|EQUIVALENTE\s+A|EXCIPIENTE|ENVASE\s+CON)\b.*$/i,'').replace(/\.\s+/g,' ').replace(/[.,;:]+$/,'').trim();
+ const words=(first||text).split(' '), short=words.slice(0,6).join(' ');
+ // Una sola línea; 30 caracteres de ancho máximo incluso con letras anchas.
+ if(short.length<=30)return short+(words.length>6?'…':'');
+ const cut=short.slice(0,29),last=cut.lastIndexOf(' ');
+ return (last>=16?cut.slice(0,last):cut).replace(/[.,;:]+$/,'')+'…';
+}
 function buildCountPdf(report){
  const W=792,H=612,rows=report.rows,pages=[];let cmds=[],y=0;
  const t=(x,y,v,size=9,bold=false)=>cmds.push('BT /'+(bold?'F2':'F1')+' '+size+' Tf 1 0 0 1 '+x+' '+y+' Tm '+countPdfText(v)+' Tj ET');
@@ -199,30 +210,29 @@ function buildCountPdf(report){
  const total=rows.reduce((a,r)=>a+qty(r.contado),0);
  const date=new Date(report.date);const dateLabel=Number.isNaN(date.getTime())?String(report.date||''):date.toLocaleString('es-MX');
  function header(){
-  cmds=[];cmds.push('0.07 0.22 0.34 rg 24 535 744 55 re f','1 1 1 rg');
-  t(35,568,'MACROXEL HPS | INVENTARIO QR - ALMACÉN',18,true);
-  t(35,548,'Listado de conteo físico por clave, lote y caducidad',11);
-  cmds.push('0.10 0.17 0.22 rg');t(25,519,'Folio: '+report.id,9,true);t(25,504,'Fecha: '+dateLabel+' | Usuario: '+report.operator,9);
-  t(25,488,'Lotes escaneados: '+rows.length+' | Piezas contadas: '+total,10,true);
-  t(25,474,'Solo lotes escaneados. No acredita la aplicación de ajustes en el Sistema Principal.',9);
-  cmds.push('0.91 0.94 0.96 rg 24 441 744 23 re f','0.10 0.17 0.22 rg');
-  [[30,'Núm.'],[65,'Clave'],[165,'Producto / descripción'],[426,'Lote'],[553,'Caducidad'],[648,'Pzs.'],[707,'Revisado']].forEach(([x,v])=>t(x,449,v,9,true));y=441;
+  cmds=[];cmds.push('0.07 0.22 0.34 rg 24 560 744 32 re f','1 1 1 rg');
+  t(32,572,'MACROXEL HPS | INVENTARIO QR - ALMACÉN',15,true);
+  cmds.push('0.10 0.17 0.22 rg');t(25,547,'Folio: '+report.id,9,true);t(25,534,'Fecha: '+dateLabel+' | Usuario: '+report.operator,9);
+  t(25,521,'Lotes escaneados: '+rows.length+' | Piezas contadas: '+total,10,true);
+  t(25,509,'Solo lotes escaneados. No acredita la aplicación de ajustes en el Sistema Principal.',8);
+  cmds.push('0.91 0.94 0.96 rg 24 485 744 18 re f','0.10 0.17 0.22 rg');
+  [[30,'Núm.'],[65,'Clave'],[165,'Producto (nombre corto)'],[426,'Lote'],[553,'Caducidad'],[648,'Pzs.'],[707,'Revisado']].forEach(([x,v])=>t(x,491,v,9,true));y=485;
  }
  function finish(){pages.push(cmds.join('\n'))}
  header();
  rows.forEach((r,i)=>{
-  const fields=[countPdfWrap(r.clave,16),countPdfWrap(r.descripcion,45),countPdfWrap(r.lote,20),countPdfWrap(r.caducidad,15),countPdfWrap(String(r.contado),9)];
+  const fields=[countPdfWrap(r.clave,16),[countPdfShortName(r.descripcion)],countPdfWrap(r.lote,14),countPdfWrap(r.caducidad,11),countPdfWrap(String(r.contado),6)];
   const n=Math.max(...fields.map(x=>x.length));
-  // Dividir descripciones largas sin truncar ningún registro y repetir encabezado.
+  // Solo los identificadores excepcionalmente largos ocupan más líneas; nunca se recortan.
   let offset=0;
   while(offset<n){
-   if(y-26<44){finish();header()}
-   const take=Math.min(n-offset,Math.max(1,Math.floor((y-44-8)/12))),h=take*12+8,base=y-14;
+   if(y-14<36){finish();header()}
+   const take=Math.min(n-offset,Math.max(1,Math.floor((y-36-4)/10))),h=take*10+4,base=y-10;
    if(i%2===1)cmds.push('0.97 0.98 0.99 rg 24 '+(y-h)+' 744 '+h+' re f');
    cmds.push('0.10 0.17 0.22 rg');
-   t(30,base,offset?'':String(i+1),9);
-   [65,165,426,553,648].forEach((x,k)=>fields[k].slice(offset,offset+take).forEach((v,j)=>t(x,base-12*j,v,9,k===4)));
-   if(!offset)cmds.push('0.36 0.42 0.47 RG 0.7 w 728 '+(base-2)+' 10 10 re S');
+   t(30,base,offset?'':String(i+1),8);
+   [65,165,426,553,648].forEach((x,k)=>fields[k].slice(offset,offset+take).forEach((v,j)=>t(x,base-10*j,v,8.5,k===4)));
+   if(!offset)cmds.push('0.36 0.42 0.47 RG 0.7 w 728 '+(base-1)+' 8 8 re S');
    line(24,y-h,768,y-h);y-=h;offset+=take;
   }
  });
