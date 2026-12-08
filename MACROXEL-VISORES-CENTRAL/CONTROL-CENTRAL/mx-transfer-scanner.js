@@ -7,7 +7,7 @@
   const $=id=>document.getElementById(id);
   let overlay=null,status=null,html5Scanner=null,starting=null,scannerSupported=false;
   let active=false,busy=false,cycle=0,torch=false,trackedCode='',photoBusy=false;
-  let stopping=Promise.resolve(),feedbackTimer=0,scanCount=0,scanPieces=0;
+  let stopping=Promise.resolve(),feedbackTimer=0,scanCount=0,scanPieces=0,greenUntil=0;
   const clean=s=>String(s==null?'':s).trim().replace(/\s+/g,'');
   const onlyDigits=s=>clean(s).replace(/\D/g,'');
   function notice(message){if(status)status.textContent=message;}
@@ -28,7 +28,7 @@
     if(flag)flag.hidden=true;
   }
   function recordSuccess(result){
-    scanCount++;scanPieces+=Number(result?.pzs)||0;
+    scanCount++;scanPieces+=Number(result?.pzs)||0;greenUntil=Date.now()+280;
     $('mxScanCount').textContent=scanCount+' lecturas agregadas · '+scanPieces+' pzs';
     $('mxScanLast').textContent=result?.message||'Producto agregado al carrito.';
     scanFeedback('success','✓ AGREGADO AL CARRITO');
@@ -295,7 +295,7 @@
     let qrDecoder=null,frame=0;
     try{if(Number.isInteger(qrFormat))qrDecoder=createScanner([qrFormat]).qrcode;}catch(_e){}
     scanner.scanContext=function(success,error){
-      if(!active||busy||photoBusy)return Promise.resolve(false);
+      if(!active||busy||photoBusy||Date.now()<greenUntil)return Promise.resolve(false);
       const video=this.renderedCamera?.getSurface?.(),canvas=this.canvasElement,ctx=this.context;
       const vw=video?.videoWidth||0,vh=video?.videoHeight||0;
       if(!canvas||!ctx||!vw||!vh)return original.call(this,success,error);
@@ -412,7 +412,7 @@
     overlay.classList.add('mx-open');active=true;
     const myCycle=++cycle;
     trackedCode='';$('mxScanManual').value='';$('mxScanRepeat').disabled=true;
-    scanCount=0;scanPieces=0;$('mxScanCount').textContent='0 lecturas agregadas · 0 pzs';$('mxScanLast').textContent='';resetFeedback();
+    scanCount=0;scanPieces=0;greenUntil=0;$('mxScanCount').textContent='0 lecturas agregadas · 0 pzs';$('mxScanLast').textContent='';resetFeedback();
     notice('Preparando lector de códigos y cámara…');
     if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){
       notice('Para escanear necesitas abrir este visor en HTTPS y permitir la cámara. También puedes buscar la clave manualmente o leer una fotografía.');
