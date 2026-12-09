@@ -11,7 +11,18 @@ const backupStorage='mx-hps-conteo-qr-almacen-respaldo-v343';
 const sessionBackup='mx-hps-conteo-qr-almacen-sesion-v343';
 const pendingStorage='mx-hps-conteo-qr-almacen-pendientes-v319';
 let stockVerified=false,warehouseSnapshotAt='',reviewSignature='',sending=false,finishing=false;
-const sameCode=(a,b)=>{const norm=v=>key(v).replace(/[^A-Z0-9.]/g,'');const x=norm(a),y=norm(b);return x===y||x.endsWith('.'+y)||y.endsWith('.'+x)};
+const canonicalCode=v=>{const raw=key(v).replace(/\s/g,'');const m=raw.match(/^(?:\d{3}\.\d{3}\.)?(\d{4})(?:\.(\d{2}))?$/);return m?m[1]+'.'+(m[2]||'00'):raw};
+const familyCode=v=>{const m=canonicalCode(v).match(/^(\d{4})\.\d{2}$/);return m?m[1]:''};
+const sameCode=(a,b)=>canonicalCode(a)===canonicalCode(b);
+const metaAliases={ubicacion:['ubicacion','ubicación','ubic'],clasificacion:['clasificacion','clasificación','clasif'],restriccion:['restriccion','restricción']};
+function metadataValue(row,field){
+ for(const a of metaAliases[field]){const v=String(row?.[a]??'').trim();if(v&&(field!=='ubicacion'||!/^(?:ALMACEN|ALMACENES|ALM|ESTANTE|ESTANTES|STOCK|ALMACEN\s*[\/-]\s*ESTANTES?)$/i.test(v.normalize('NFD').replace(/[\u0300-\u036f]/g,''))))return v}return '';
+}
+function inheritedMetadata(clave,inventory,catalog){
+ const f=familyCode(clave),same=r=>sameCode(r?.clave||r?.csg||r?.codigo,clave),family=r=>!!f&&familyCode(r?.clave||r?.csg||r?.codigo)===f;
+ const groups=[inventory.filter(same),inventory.filter(family),catalog.filter(same),catalog.filter(family)],out={};
+ for(const field of Object.keys(metaAliases)){out[field]='';for(const group of groups){const found=group.map(r=>metadataValue(r,field)).find(Boolean);if(found){out[field]=found;break}}}return out;
+}
 let root,scanner=null,scanning=false,processing=false,stock=[],unclassified=0,count=new Map(),last='',lastAt=0;
 // Aislar exclusivamente las existencias de ALMACEN antes de proponer bajas.
 function normalizePlace(v){return String(v??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();}
@@ -29,10 +40,10 @@ function warehouseQty(r){
 function toRow(r){
  const existencia=warehouseQty(r);
  if(existencia===null)return null;
- return {inventoryId:String(r.inventoryId??r._id??r.id??''),clave:String(r.clave||r.codigo||''),lote:String(r.lote||r.lot||''),caducidad:String(r.caducidad||r.fecha_caducidad||r.cad||''),codigo_barras:String(r.codigo_barras||r.codigoBarras||''),existencia,estantes:qty(r.estantes??r.est??r.pzs_estantes??r.existencia_estantes),ubicacion:'ALMACEN',descripcion:String(r.descripcion||r.nombre||r.producto||''),unidad:String(r.unidad||r.presentacion||'')};
+ return {inventoryId:String(r.inventoryId??r._id??r.id??''),clave:String(r.clave||r.codigo||''),lote:String(r.lote||r.lot||''),caducidad:String(r.caducidad||r.fecha_caducidad||r.cad||''),codigo_barras:String(r.codigo_barras||r.codigoBarras||''),existencia,estantes:qty(r.estantes??r.est??r.pzs_estantes??r.existencia_estantes),ubicacion:metadataValue(r,'ubicacion'),clasificacion:metadataValue(r,'clasificacion'),restriccion:metadataValue(r,'restriccion'),descripcion:String(r.descripcion||r.nombre||r.producto||''),unidad:String(r.unidad||r.presentacion||'')};
 }
 // Identificador compuesto: cada lote y caducidad se contabilizan por separado.
-function ident(r){return JSON.stringify([key(r.clave),key(r.lote),key(r.caducidad)]);}
+function ident(r){return JSON.stringify([canonicalCode(r.clave),key(r.lote),key(r.caducidad)]);}
 function flash(){
  const layer=$('mxInvQrFlash');if(!layer)return;
  layer.classList.remove('mx-inv-flash-on');
@@ -328,16 +339,17 @@ async function buildRequest(mode){
   if(!r){
     const catalog=window.mxCpmCache?.getLocal?.()||[];
     const cat=Array.isArray(catalog)?catalog.find(x=>sameCode(x.clave||x.csg||x.codigo,c.clave)):null;
+    const meta=inheritedMetadata(c.clave,stock,Array.isArray(catalog)?catalog:[]);
     const desc=String(c.descripcion||'').trim(),name=desc&&!/No encontrado en inventario/i.test(desc)?desc:String(cat?.descripcion||cat?.nombre||'').trim();
     if(!name){notFound.push(c.clave+' / '+c.lote+' (sin descripción en Inventario/Catálogo)');continue}
-    items.push({createNew:true,isNew:true,clave:c.clave,descripcion:name,unidad:String(c.unidad||cat?.unidad||cat?.presentacion||''),lote:c.lote,caducidad:c.caducidad,almacenNuevo:qty(c.contado),estantesNuevo:0,ubicacion:'ALMACEN',countSessionId:session});continue;
+    items.push({createNew:true,isNew:true,clave:c.clave,descripcion:name,unidad:String(c.unidad||cat?.unidad||cat?.presentacion||''),lote:c.lote,caducidad:c.caducidad,almacenNuevo:qty(c.contado),estantesNuevo:0,...meta,countSessionId:session});continue;
   }
-  items.push({inventoryId:r.inventoryId,clave:r.clave,codigo_barras:r.codigo_barras,descripcion:r.descripcion,unidad:r.unidad,lote:r.lote,caducidad:r.caducidad,expectedAlmacen:r.existencia,expectedEstantes:r.estantes,almacenNuevo:qty(c.contado),estantesNuevo:r.estantes,reconcileMovements:true,reconcileFields:['almacen'],countSessionId:session,countedAt:now.toISOString(),countedAtMs:now.getTime(),ubicacion:'ALMACEN'});
+  items.push({inventoryId:r.inventoryId,clave:r.clave,codigo_barras:r.codigo_barras,descripcion:r.descripcion,unidad:r.unidad,lote:r.lote,caducidad:r.caducidad,expectedAlmacen:r.existencia,expectedEstantes:r.estantes,almacenNuevo:qty(c.contado),estantesNuevo:r.estantes,reconcileMovements:true,reconcileFields:['almacen'],countSessionId:session,countedAt:now.toISOString(),countedAtMs:now.getTime()});
  }
  if(notFound.length)throw Error('Se conservó el conteo, pero '+notFound.length+' lote(s) necesitan vinculación con Inventario o Catálogo antes de enviarse: '+notFound.slice(0,6).join('; '));
  if(mode==='eliminar'){
   if(!stockVerified)throw Error('No hay una fotografía verificada de ALMACEN. Solo puede conservar los no escaneados.');
-  for(const r of unscannedWarehouse())items.push({inventoryId:r.inventoryId,clave:r.clave,descripcion:r.descripcion,lote:r.lote,caducidad:r.caducidad,expectedAlmacen:r.existencia,expectedEstantes:r.estantes,almacenNuevo:0,estantesNuevo:r.estantes,reconcileMovements:true,reconcileFields:['almacen'],autoZeroUncounted:true,countSessionId:session,ubicacion:'ALMACEN'});
+  for(const r of unscannedWarehouse())items.push({inventoryId:r.inventoryId,clave:r.clave,descripcion:r.descripcion,lote:r.lote,caducidad:r.caducidad,expectedAlmacen:r.existencia,expectedEstantes:r.estantes,almacenNuevo:0,estantesNuevo:r.estantes,reconcileMovements:true,reconcileFields:['almacen'],autoZeroUncounted:true,countSessionId:session});
  }
  const branch=getBranch(),id='invcount_qr_'+now.getTime()+'_'+Math.random().toString(36).slice(2,9);
  const req={id,status:'pending',estado:'PENDIENTE_VALIDACION',source:'VISOR_CENTRAL_INVENTARIO_QR_ALMACEN',branch,systemId:branch,inventoryMode:'almacen',inventoryModeLabel:'Inventario QR · Almacén',createdAt:now.toISOString(),createdAtMs:now.getTime(),createdBy:activeOperator(),totalProductos:items.length,items,viewerVersion:'1.0.321',uncountedPolicy:mode==='eliminar'?'zero':'keep',uncountedZeroed:mode==='eliminar'?unscannedWarehouse().length:0,snapshotAt:warehouseSnapshotAt,countSessionId:session,reason:'Conteo físico QR de almacén',untouchedPolicy:mode==='eliminar'?'ZERO_ONLY_VERIFIED_WAREHOUSE':'KEEP_EXISTING',untouchedProducts:mode==='eliminar'?0:unscannedWarehouse().length};
