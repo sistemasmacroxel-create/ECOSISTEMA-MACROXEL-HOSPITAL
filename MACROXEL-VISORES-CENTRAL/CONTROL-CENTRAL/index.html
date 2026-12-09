@@ -5949,14 +5949,14 @@ setInterval(applyAll,1200);setTimeout(applyAll,0);
 
 <script src="html5-qrcode.min.js?v=20261105b" defer></script>
 <script src="mx-transfer-scanner.js?v=20261207-v3-qr-hd-verde" defer></script>
-<script id="mx-inventario-qr-access-v20261208">
+<script id="mx-inventario-qr-access-v20261208" data-mx-inventario-qr="1">
 (function(){
  'use strict';
  if(window.__mxQrAccess20261208)return;window.__mxQrAccess20261208=true;
  const $=id=>document.getElementById(id);
  let pending=null;
  function source(){
-  const file='mx-inventario-qr.js?v=20261208-acceso-qr-v3';
+  const file='mx-inventario-qr.js?v=20261208-camara-qr-v4';
   if(location.hostname.toLowerCase()==='sistemasmacroxel-create.github.io')
    return new URL('/ECOSISTEMA-MACROXEL-HOSPITAL/MACROXEL-VISORES-CENTRAL/CONTROL-CENTRAL/'+file,location.origin).href;
   return new URL(file,document.baseURI).href;
