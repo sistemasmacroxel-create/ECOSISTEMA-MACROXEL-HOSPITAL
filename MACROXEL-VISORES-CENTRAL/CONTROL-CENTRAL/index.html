@@ -1115,7 +1115,8 @@ body.mx-auth-blue-flash-v167::after{content:"";position:fixed;inset:0;z-index:21
 </section>
 <section class="mx-hidden" id="etiquetasView" aria-label="Generador de etiquetas CPM">
 <div class="card" style="padding:0;overflow:hidden;border-radius:14px">
-<iframe id="mxEtiquetasFrame" title="Macroxel: Generador de etiquetas CPM" src="etiquetas.html?v=20261119-v362-claves-dinamicas" loading="lazy" style="width:100%;height:calc(100dvh - 155px);min-height:750px;border:0;display:block;background:#f2f6f7" allow="clipboard-write"></iframe>
+<div id="mxEtiquetasLoadState" role="status" style="padding:14px;color:#123c51;background:#f2f6f7"><span id="mxEtiquetasLoadText">Abriendo generador de etiquetas…</span> <button type="button" id="mxEtiquetasRetry" hidden style="padding:8px 12px;border:1px solid #a8c7d1;border-radius:8px;background:#fff;color:#123c51;font-weight:700">Reintentar carga</button></div>
+<iframe id="mxEtiquetasFrame" title="Macroxel: Generador de etiquetas CPM" src="about:blank" loading="eager" style="width:100%;height:calc(100dvh - 155px);min-height:750px;border:0;display:block;background:#f2f6f7" allow="clipboard-write"></iframe>
 </div></section>
 <section class="mx-hidden" id="transferView">
 <div class="card transfer-card">
@@ -5949,5 +5950,90 @@ setInterval(applyAll,1200);setTimeout(applyAll,0);
 <script src="html5-qrcode.min.js?v=20261105b" defer></script>
 <script src="mx-transfer-scanner.js?v=20261207-v3-qr-hd-verde" defer></script>
 <script src="mx-inventario-qr.js?v=20261208-pdf-compacto-v2" defer></script>
+<script id="mx-etiquetas-loader-v20261208">
+(function(){
+ 'use strict';
+ if(window.__mxEtiquetasLoader20261208)return;window.__mxEtiquetasLoader20261208=true;
+ const $=id=>document.getElementById(id);
+ const version='20261208-etiquetas-restaurado-v1';
+ let state='idle',attempt=0,timer=0,frame=null,controller=null;
+ function labelUrl(){
+  // La entrada Control-Central-Farmacia renderiza el HTML de otro repositorio.
+  // No depender de la resolución de rutas del documento reescrito en Safari.
+  if(location.hostname.toLowerCase()==='sistemasmacroxel-create.github.io')
+   return new URL('/ECOSISTEMA-MACROXEL-HOSPITAL/MACROXEL-VISORES-CENTRAL/CONTROL-CENTRAL/etiquetas.html?v='+version,location.origin);
+  return new URL('etiquetas.html?v='+version,document.baseURI);
+ }
+ function visible(){const view=$('etiquetasView');return !!view&&!view.hidden&&!view.classList.contains('mx-hidden')}
+ function status(message,failed=false){
+  const host=$('mxEtiquetasLoadState'),msg=$('mxEtiquetasLoadText'),retry=$('mxEtiquetasRetry');
+  if(host)host.style.display=message?'block':'none';
+  if(msg)msg.textContent=message;
+  if(retry){retry.hidden=!failed;retry.style.display=failed?'inline-block':'none'}
+ }
+ function clear(){clearTimeout(timer);timer=0;if(controller){controller.abort();controller=null}}
+ function loaded(){
+  try{return !!frame?.contentDocument?.getElementById('search-input')&&typeof frame.contentWindow?.MacroxelCPM?.refreshLiveCatalog==='function'}catch(_e){return false}
+ }
+ function ready(){
+  clear();state='ready';status('');
+  if(visible())try{frame.contentWindow.MacroxelCPM.refreshLiveCatalog(false)?.catch?.(()=>{})}catch(_e){}
+ }
+ function failed(){
+  clear();state='failed';status('No se pudo abrir Etiquetas. Reintenta la carga; tus etiquetas guardadas no se eliminarán.',true);
+ }
+ function watch(token,deadline,onFail){
+  clearTimeout(timer);
+  const check=()=>{
+   if(token!==attempt)return;
+   if(loaded()){ready();return}
+   if(Date.now()>=deadline){onFail();return}
+   timer=setTimeout(check,300);
+  };
+  check();
+ }
+ async function fallback(token){
+  if(token!==attempt)return;
+  if(loaded()){ready();return}
+  clear();state='fallback';status('Recuperando el generador de etiquetas…');
+  const url=labelUrl();url.searchParams.set('retry',String(Date.now()));
+  const ac=new AbortController();controller=ac;
+  timer=setTimeout(()=>ac.abort(),15000);
+  try{
+   const res=await fetch(url.href,{cache:'no-store',signal:ac.signal,credentials:'same-origin'});
+   if(!res.ok)throw Error('HTTP '+res.status);
+   let html=await res.text();
+   if(!/<html(?:\s|>)/i.test(html)||!html.includes('id="search-input"')||!html.includes('MacroxelCPM'))throw Error('Contenido de Etiquetas inválido');
+   if(token!==attempt)return;
+   clear();const base=new URL('./',url).href.replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+   if(!/<base\s/i.test(html))html=html.replace(/<head([^>]*)>/i,'<head$1><base href="'+base+'">');
+   // srcdoc conserva el mismo origen, la cola local y el acceso al inventario del padre.
+   frame.srcdoc=html;
+   watch(token,Date.now()+15000,failed);
+  }catch(e){if(token===attempt){console.warn('[Macroxel Etiquetas] recuperación:',e);failed()}}
+ }
+ function open(force=false){
+  if(!visible())return;
+  frame=$('mxEtiquetasFrame');if(!frame)return;
+  if(!force&&loaded()){if(state!=='ready')ready();return}
+  if(!force&&(state==='loading'||state==='fallback'))return;
+  clear();const token=++attempt;state='loading';status('Abriendo generador de etiquetas…');
+  const url=labelUrl();if(force)url.searchParams.set('retry',String(Date.now()));
+  frame.loading='eager';
+  frame.removeAttribute('srcdoc');
+  frame.src=url.href;
+  watch(token,Date.now()+12000,()=>void fallback(token));
+ }
+ function init(){
+  const view=$('etiquetasView');if(!view)return;
+  $('mxEtiquetasRetry')?.addEventListener('click',()=>open(true));
+  window.addEventListener('mx-module-active-change',e=>{if(e.detail?.active==='labels')open()});
+  // También cubre la apertura directa por hash y navegaciones previas al evento.
+  new MutationObserver(()=>{if(visible())open()}).observe(view,{attributes:true,attributeFilter:['class','hidden']});
+  if(visible())open();
+ }
+ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
+})();
+</script>
 </body>
 </html>
