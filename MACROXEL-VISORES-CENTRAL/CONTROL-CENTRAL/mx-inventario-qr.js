@@ -129,19 +129,52 @@ async function register(raw){
  save();table();flash();notify('✓ '+d.clave+' · '+d.lote+' · +'+d.pzs+' piezas');try{navigator.vibrate?.(80);}catch{}
  }catch(e){notify(e.message||String(e));}finally{processing=false;}
 }
-async function stop(){scanning=false;const s=scanner;scanner=null;if(!s)return;try{if(s.isScanning)await s.stop();}catch{}try{await s.clear();}catch{}}
+let qrVendorPending=null,qrStarting=false,qrCameraCycle=0;
+function qrVendorUrl(){
+ const file='html5-qrcode.min.js?v=20261208-qr-local';
+ if(location.hostname.toLowerCase()==='sistemasmacroxel-create.github.io')
+  return new URL('/ECOSISTEMA-MACROXEL-HOSPITAL/MACROXEL-VISORES-CENTRAL/CONTROL-CENTRAL/'+file,location.origin).href;
+ return new URL(file,document.baseURI).href;
+}
+function loadQrVendor(){
+ if(typeof window.Html5Qrcode==='function')return Promise.resolve();
+ if(qrVendorPending)return qrVendorPending;
+ qrVendorPending=new Promise((resolve,reject)=>{
+  const script=document.createElement('script');let done=false,timer=0;
+  const finish=error=>{if(done)return;done=true;clearTimeout(timer);script.onload=script.onerror=null;if(error){script.remove();reject(error)}else resolve()};
+  script.src=qrVendorUrl();script.async=true;
+  script.onload=()=>finish(typeof window.Html5Qrcode==='function'?null:new Error('La librería QR no se inicializó.'));
+  script.onerror=()=>finish(new Error('No se pudo descargar la librería QR del repositorio central.'));
+  timer=setTimeout(()=>finish(new Error('La carga del lector QR tardó demasiado.')),12000);
+  document.head.appendChild(script);
+ }).finally(()=>{qrVendorPending=null});
+ return qrVendorPending;
+}
+async function stop(){
+ ++qrCameraCycle;scanning=false;const s=scanner;scanner=null;
+ if(!s)return;
+ try{if(s.isScanning)await s.stop()}catch{}
+ try{await s.clear()}catch{}
+}
 async function camera(){
- if(scanning){await stop();$('mxInvQrCamera').textContent='📷 Activar cámara';return;}
- if(!window.isSecureContext) return notify('La cámara requiere HTTPS.');
- if(typeof window.Html5Qrcode!=='function'){
- await new Promise((resolve,reject)=>{const s=document.createElement('script');s.src=new URL('html5-qrcode.min.js',document.baseURI).href;s.onload=resolve;s.onerror=reject;document.head.appendChild(s);}).catch(()=>{});
- }
- if(typeof window.Html5Qrcode!=='function')return notify('No cargó el lector QR.');
- const formats=window.Html5QrcodeSupportedFormats||{};
- const s=new Html5Qrcode('mxInvQrReader',{formatsToSupport:[formats.QR_CODE],verbose:false});
- scanner=s;scanning=true;$('mxInvQrCamera').textContent='Detener cámara';
- try{await s.start({facingMode:'environment'},{fps:12,qrbox:{width:230,height:230}},v=>void register(v),()=>{});notify('Escanea las etiquetas QR de Almacén.');}
- catch(e){await stop();$('mxInvQrCamera').textContent='📷 Activar cámara';notify('No se pudo abrir la cámara: '+(e?.message||e));}
+ if(qrStarting)return;
+ if(scanning){await stop();$('mxInvQrCamera').textContent='📷 Activar cámara';return}
+ if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)return notify('La cámara requiere HTTPS y acceso a la cámara del dispositivo.');
+ const token=++qrCameraCycle,button=$('mxInvQrCamera');
+ qrStarting=true;button.disabled=true;notify('Preparando lector QR y cámara…');
+ let instance=null;
+ try{
+  await loadQrVendor();
+  if(token!==qrCameraCycle||root.hidden)return;
+  const formats=window.Html5QrcodeSupportedFormats||{},opts={verbose:false,useBarCodeDetectorIfSupported:false};
+  if(Number.isInteger(formats.QR_CODE))opts.formatsToSupport=[formats.QR_CODE];
+  instance=new window.Html5Qrcode('mxInvQrReader',opts);scanner=instance;
+  await instance.start({facingMode:'environment'},{fps:12,qrbox:{width:230,height:230}},v=>{if(scanning&&token===qrCameraCycle)void register(v)},()=>{});
+  if(token!==qrCameraCycle||root.hidden){try{if(instance.isScanning)await instance.stop()}catch{}try{await instance.clear()}catch{}return}
+  scanning=true;button.textContent='Detener cámara';notify('Escanea las etiquetas QR de Almacén.');
+ }catch(e){
+  if(token===qrCameraCycle){await stop();button.textContent='📷 Activar cámara';notify('No se pudo abrir el lector QR: '+(e?.message||e)+'. Puedes reintentar.')}
+ }finally{qrStarting=false;button.disabled=false}
 }
 function exportCsv(data,name){
  const fields=['clave','lote','caducidad','ubicacion','existencia','contado','accion'];
@@ -367,7 +400,7 @@ function init(){
  root.innerHTML='<div id="mxInvQrFlash" aria-hidden="true"></div><div id="mxInvQrPanel"><h2>📦 Inventario QR · Almacén</h2><p>Conteo independiente. Nada se elimina automáticamente.</p><button id="mxInvQrCamera">📷 Activar cámara</button><button id="mxInvQrClose">Cerrar</button><button id="mxInvQrCancelInventory" type="button" hidden>Cancelar inventario</button><div id="mxInvQrReader"></div><p id="mxInvQrStatus" role="status"></p><strong id="mxInvQrSummary"></strong><div style="max-height:35vh;overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th>Clave</th><th>Lote</th><th>Caducidad</th><th>Contadas</th><th>Acción</th></tr></thead><tbody id="mxInvQrRows"></tbody></table></div><p id="mxInvQrMissing"></p><button id="mxInvQrFinish">Finalizar conteo</button><button id="mxInvQrLastPdf" type="button" hidden>📄 Descargar último PDF</button><button id="mxInvQrSendPending" type="button">📤 Enviar conteo guardado</button><div id="mxInvQrFinal" hidden><h3>Productos no escaneados</h3><p id="mxInvQrFinalSummary"></p><button id="mxInvQrKeep">✅ CONSERVAR cantidades</button><button id="mxInvQrDelete">⚠️ PONER EN CERO (ALMACÉN)</button><button id="mxInvQrCancel">Volver sin enviar</button><p id="mxInvQrFinalNote"></p><p>Elige una opción para enviar. Tras confirmarse su recepción, se descarga el PDF de los lotes escaneados y se limpia el conteo local. La aplicación de ajustes requiere VALIDACIÓN del Sistema Principal.</p></div></div>';
  document.body.appendChild(root);restore();
  $('mxInvQrCamera').onclick=()=>void camera();
- $('mxInvQrClose').onclick=()=>{void stop();root.hidden=true;};
+ $('mxInvQrClose').onclick=()=>{root.hidden=true;void stop();$('mxInvQrCamera').textContent='📷 Activar cámara';};
  $('mxInvQrCancelInventory').onclick=()=>void cancelInventory();
  window.addEventListener('pagehide',()=>{if(count.size)save();});
  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&count.size)save();});
