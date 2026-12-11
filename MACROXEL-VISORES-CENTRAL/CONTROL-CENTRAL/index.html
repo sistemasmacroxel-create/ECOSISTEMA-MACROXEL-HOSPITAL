@@ -1146,6 +1146,7 @@ body.mx-auth-blue-flash-v167::after{content:"";position:fixed;inset:0;z-index:21
 </div>
 </div>
 <div id="transferCaptureStatus" role="status" aria-live="polite" style="font-size:13px;font-weight:700;overflow-wrap:anywhere"></div>
+<div id="transferDraftStatus" role="status" aria-live="polite" style="font-size:12px;color:#166534;overflow-wrap:anywhere"></div>
 <div id="transferDeliveryStatus" role="status" aria-live="polite" style="font-size:13px;font-weight:700;color:#166534;overflow-wrap:anywhere"></div>
 <div class="status" id="transferInventoryStatus">Abre esta pestaña para usar el CPM local y consultar existencias.</div>
 <div class="transfer-results" id="transferResults">
@@ -2394,6 +2395,46 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
   function updateHistory(record){const rows=loadHistory(),i=rows.findIndex(x=>x.id===record.id);if(i>=0)rows[i]=Object.assign({},rows[i],record);else rows.unshift(record);saveHistory(rows);renderHistory();renderTransferAdjustments();}
   function makeId(){return`tr_${Date.now()}_${Math.random().toString(36).slice(2,10)}`;}function makeRequestFolio(){const d=new Date(),b=norm(cfg().branch).replace(/[^A-Z0-9]/g,'').slice(0,12)||'HGAM';return`SOL-${b}-${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}-${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}${String(d.getSeconds()).padStart(2,'0')}-${Math.random().toString(36).slice(2,6).toUpperCase()}`;}
   function formatDate(v){const d=new Date(v);return Number.isNaN(d.getTime())?txt(v):d.toLocaleString('es-MX',{timeZone:'America/Mexico_City',hour12:false});}function cartKey(x){return[norm(x.clave),norm(x.codigo_barras),norm(x.lote),norm(x.caducidad)].join('|');}function setStatus(m,k=''){for(const id of ['transferSendStatus','transferCaptureStatus']){const el=$(id);if(!el)continue;el.textContent=m;el.style.color=k==='bad'?'#991b1b':k==='ok'?'#166534':'#64748b';el.style.fontWeight=k?'800':'normal';}}
+  // Borrador por pestaña e instalación. No envía ni reserva existencias.
+  const TRANSFER_DRAFT_PREFIX='mx_transfer_draft_v404__';
+  let transferDraftBranch='',transferFinalizing=false;
+  function transferCurrentBranch(){return txt(cfg().branch).toUpperCase();}
+  function transferDraftKey(branch=transferDraftBranch){return TRANSFER_DRAFT_PREFIX+encodeURIComponent(branch);}
+  function transferDraftNotice(message,bad=false){const el=$('transferDraftStatus');if(el){el.textContent=message;el.style.color=bad?'#991b1b':'#166534';}}
+  function persistTransferDraft(){
+    if(!transferDraftBranch)return false;
+    try{
+      sessionStorage.setItem(transferDraftKey(),JSON.stringify({version:1,branch:transferDraftBranch,direction:lastDirection,items:cart,reviewContext}));
+      transferDraftNotice(cart.length?'Carrito guardado en esta pestaña · '+cart.length+' partidas.':'');
+      return true;
+    }catch(_e){transferDraftNotice('No se pudo guardar el borrador en este navegador. No recargues ni cierres la pestaña.',true);return false;}
+  }
+  function restoreTransferDraft(){
+    const branch=transferCurrentBranch();
+    if(!branch||(branch==='HGAM'&&!cfg().db))return false;
+    if(transferDraftBranch===branch)return true;
+    if(transferDraftBranch&&(cart.length||transferFinalizing)){transferDraftNotice('La instalación cambió. Se conservó el carrito anterior; vuelve a su conexión para continuar.',true);return false;}
+    try{
+      const raw=sessionStorage.getItem(transferDraftKey(branch)),draft=raw?JSON.parse(raw):null;
+      if(draft){
+        if(draft.version!==1||draft.branch!==branch||!Array.isArray(draft.items)||!['A2E','E2A',''].includes(draft.direction))throw new Error('Borrador inválido');
+        const rows=draft.items;
+        if(rows.some(row=>!row||typeof row!=='object'||!Number.isSafeInteger(Number(row.pzs))||Number(row.pzs)<=0||(!txt(row.clave)&&!txt(row.codigo_barras)))||(rows.length&&!draft.direction))throw new Error('Borrador inválido');
+        cart=rows;reviewContext=draft.reviewContext||null;lastDirection=draft.direction;
+      }else{cart=[];reviewContext=null;lastDirection='';}
+      transferDraftBranch=branch;
+      const directionEl=$('transferDirection');if(directionEl)directionEl.value=lastDirection;
+      transferDraftNotice(cart.length?'Carrito recuperado · '+cart.length+' partidas. Revisa existencias antes de finalizar.':'');
+      return true;
+    }catch(_e){transferDraftNotice('No se pudo recuperar el borrador. No se ha eliminado su contenido guardado.',true);return false;}
+  }
+  function refreshTransferDraftScope(){const before=transferDraftBranch;if(restoreTransferDraft()&&before!==transferDraftBranch)updateDirectionUi();}
+  function canEditTransferDraft(){
+    if(transferFinalizing||inflightLoad()){setStatus('Hay un envío pendiente de confirmar. Pulsa Finalizar para verificar el mismo folio antes de modificar el carrito.','bad');return false;}
+    if(!restoreTransferDraft()){setStatus('No se pudo confirmar la instalación del carrito. Se conserva el borrador anterior.','bad');return false;}
+    return true;
+  }
+  window.mxTransferHasDraft=()=>cart.length>0&&transferDraftBranch===transferCurrentBranch();
   function transferCaptureActive(){const nav=window.mxTransferStableNavigation;return nav?nav.active==='transfer':!$('transferView')?.classList.contains('mx-hidden');}
   function selectedDirectionCode(){const value=String($('transferDirection')?.value||'').toUpperCase();return value==='A2E'||value==='E2A'?value:'';}
   function direction(){const value=selectedDirectionCode()||'A2E';return value==='E2A'?{code:value,from:'estantes',to:'almacen',fromLabel:'Estantes',toLabel:'Almacén',title:'Transferencia de Estantes a Almacén'}:{code:value,from:'almacen',to:'estantes',fromLabel:'Almacén',toLabel:'Estantes',title:'Transferencia de Almacén a Estantes'};}
@@ -2636,13 +2677,13 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     if(selectContent)transferSelectSearchNow();
   }
   function addSelected(){
-    if(!selectedItem||!transferCaptureActive()||!selectedDirectionCode()||selectedItem.directionCode!==selectedDirectionCode())return;
+    if(!selectedItem||!transferCaptureActive()||!selectedDirectionCode()||selectedItem.directionCode!==selectedDirectionCode()||!canEditTransferDraft())return;
     const plan=manualTransferPlan(selectedItem,$('transferQtyInput').value,true);
     if(!plan.ok){$('transferQtyHelp').textContent=plan.message;$('transferQtyHelp').style.color='#991b1b';return;}
     const key=cartKey(selectedItem);
     if(cart.some(x=>cartKey(x)===key)){$('transferQtyHelp').textContent='Este lote ya está en el carrito. Elimínalo para cambiar la cantidad o la presentación.';return;}
     cart.push({...selectedItem,pzs:plan.qty,origenDescontar:plan.qty,destinoSumar:plan.qty,ampPacking:plan.pack,conservationMode:plan.conservationMode,directionCode:direction().code,unidadesPorEmpaqueDetectadas:plan.unitsPerPackage});
-    closeQty();renderCart();setStatus('✓ '+plan.qty+' pzs agregadas al carrito.','ok');const q=$('transferQ');if(q){q.value='';renderResults();}focusTransferSearch(true);
+    persistTransferDraft();closeQty();renderCart();setStatus('✓ '+plan.qty+' pzs agregadas al carrito.','ok');const q=$('transferQ');if(q){q.value='';renderResults();}focusTransferSearch(true);
   }
   // Evitar suponer que una caja rotulada en ámpulas ya está contada por ámpula.
   function requiresManualAmpChoice(product){
@@ -2653,6 +2694,8 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
   // Entrada validada desde el escáner. No modifica existencias hasta Finalizar transferencia.
   window.mxTransferScanAdd=async function(scanned={}){
     if(!transferCaptureActive())return{ok:false,message:'Abre Transferencias antes de agregar el código.'};
+    if(!canEditTransferDraft())return{ok:false,message:'Carrito protegido. Confirma el envío pendiente o revisa la conexión.'};
+    const draftBranchAtScan=transferDraftBranch;
     const d=requireDirection();
     if(!d)return{ok:false,message:'Selecciona el sentido de la transferencia antes de escanear.'};
     const raw=txt(scanned.clave||scanned.key);
@@ -2667,7 +2710,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     const product=eligible[0];
     let lots=[];
     try{lots=await transferLotsFast(product);}catch(e){return{ok:false,message:'No se pudieron consultar los lotes: '+(e?.message||e)}}
-    if(!transferCaptureActive()||selectedDirectionCode()!==d.code)return{ok:false,message:'La captura cambió; vuelve a escanear en el sentido seleccionado.'};
+    if(!transferCaptureActive()||selectedDirectionCode()!==d.code||draftBranchAtScan!==transferCurrentBranch()||!canEditTransferDraft())return{ok:false,message:'La captura cambió; vuelve a escanear en el sentido seleccionado.'};
     const normalized=(v)=>norm(v).replace(/\s+/g,'');
     const expiryComparable=(v)=>{
       const s=txt(v).trim();
@@ -2709,7 +2752,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     const updates={pzs:newQty,origenDescontar:plan.sourceQty,destinoSumar:plan.destinationQty,directionCode:d.code,cantidadManualSinLimite:false,unidadesPorEmpaqueDetectadas:1};
     if(prior)Object.assign(prior,updates);
     else cart.push(Object.assign({},row,updates));
-    renderCart();
+    persistTransferDraft();renderCart();
     const msg='✓ '+qty+' pzs agregadas al carrito · '+product.clave+' · Lote '+(row.lote||'—')+' · Cad. '+(row.caducidad||'—')+'.';
     setStatus(msg,'ok');
     return{ok:true,message:msg,lote:row.lote,caducidad:row.caducidad,pzs:qty};
@@ -2726,13 +2769,13 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
       }).join(''):`<div class="empty">No hay productos en el carrito que coincidan con “${esc($('transferCartQ')?.value||'')}”.</div>`)
       :'<div class="empty">Agrega productos al carrito.</div>';
     document.querySelectorAll('[data-cart-remove]').forEach(b=>b.onclick=()=>{
-      const i=Number(b.dataset.cartRemove),row=cart[i];if(!row)return;
+      const i=Number(b.dataset.cartRemove),row=cart[i];if(!row||!canEditTransferDraft())return;
       const qty=Math.max(1,Math.floor(num(row.pzs)||1));
       const ok=window.confirm(`¿Eliminar este producto del carrito?\n\n${txt(row.clave)||'SIN CLAVE'} — ${txt(row.descripcion)||'Sin descripción'}\nLote: ${txt(row.lote)||'SIN LOTE'}\nCantidad: ${qty} pieza${qty===1?'':'s'}\n\nConfirma para eliminarlo. Si cancelas, el producto permanecerá en el carrito.`);
       if(!ok){setStatus('Se conservó el producto en el carrito.');return;}
-      cart.splice(i,1);renderCart();setStatus(`Producto eliminado del carrito: ${txt(row.clave)||'SIN CLAVE'}.`,'ok');
+      cart.splice(i,1);if(!cart.length)reviewContext=null;persistTransferDraft();renderCart();setStatus(`Producto eliminado del carrito: ${txt(row.clave)||'SIN CLAVE'}.`,'ok');
     });
-    function updateLine(i){const row=cart[i];if(!row)return;const qtyInput=document.querySelector(`[data-cart-qty="${i}"]`),qty=Math.max(1,Math.floor(num(qtyInput?.value)||1)),plan=manualTransferPlan(row,qty);if(!plan.ok){setStatus(plan.message,'bad');qtyInput?.classList.add('mx-invalid');return;}row.pzs=qty;row.origenDescontar=plan.sourceQty;row.destinoSumar=plan.destinationQty;row.cantidadManualSinLimite=false;row.unidadesPorEmpaqueDetectadas=plan.unitsPerPackage;qtyInput?.classList.remove('mx-invalid');setStatus(`Cantidad actualizada: ${plan.sourceQty} de ${d.fromLabel} → ${plan.destinationQty} a ${d.toLabel}.`,'ok');renderTotal();}
+    function updateLine(i){const row=cart[i];if(!row)return;if(!canEditTransferDraft()){renderCart();return;}const qtyInput=document.querySelector(`[data-cart-qty="${i}"]`),qty=Math.max(1,Math.floor(num(qtyInput?.value)||1)),plan=manualTransferPlan(row,qty);if(!plan.ok){setStatus(plan.message,'bad');qtyInput?.classList.add('mx-invalid');return;}row.pzs=qty;row.origenDescontar=plan.sourceQty;row.destinoSumar=plan.destinationQty;row.cantidadManualSinLimite=false;row.unidadesPorEmpaqueDetectadas=plan.unitsPerPackage;qtyInput?.classList.remove('mx-invalid');setStatus(`Cantidad actualizada: ${plan.sourceQty} de ${d.fromLabel} → ${plan.destinationQty} a ${d.toLabel}.`,'ok');persistTransferDraft();renderTotal();}
     document.querySelectorAll('[data-cart-qty]').forEach(inp=>inp.onchange=()=>updateLine(Number(inp.dataset.cartQty)));
     renderTotal();updateFloatingCartButton();
   }
@@ -2813,8 +2856,11 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
   async function finishPending(request){
     const remote=await sendPendingOnce(request);
     const entry={...request,...remote,estado:remote.status||'pending',requestFolio:request.requestFolio};
-    updateHistory(entry);inflightClear();
+    if(transferCurrentBranch()!==txt(request.sucursal).toUpperCase()||transferDraftBranch!==txt(request.sucursal).toUpperCase())throw new Error('La conexión cambió durante el envío. Se conserva el identificador para verificarlo.');
+    updateHistory(entry);
     cart=[];reviewContext=null;selectedItem=null;transferSearchSelectArmed=false;
+    if(!persistTransferDraft())throw new Error('No se pudo guardar el estado confirmado del carrito. Se conserva el identificador para evitar duplicados.');
+    inflightClear();
     if($('transferQ'))$('transferQ').value='';renderResults();renderCart();setTransferCartOpen(false,{focusSearch:true});
     const sentMessage=norm(remote.status)==='APPLIED'?`Transferencia ya aplicada: ${remote.folio||request.requestFolio}. No se duplicó.`:norm(remote.status)==='REJECTED'?`Transferencia rechazada: ${remote.message||'Revisa el historial.'}`:`Solicitud recibida: ${request.requestFolio}. Pendiente de aplicación por el Sistema Principal.`;
     setStatus(sentMessage,norm(remote.status)==='REJECTED'?'bad':'ok');
@@ -2826,11 +2872,13 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
     if(['PENDING','PROCESSING','PENDIENTE'].includes(norm(remote.status||'pending')))watchResponse(request.id);
   }
   async function finalize(){
+    if(transferFinalizing)return;
+    if(!restoreTransferDraft()){setStatus('Revisa la conexión de la instalación del carrito.','bad');return;}
     const previous=inflightLoad();
     if(previous){
-      $('btnFinalizeTransfer').disabled=true;setStatus(`Verificando el envío anterior ${previous.requestFolio} sin crear otra solicitud...`);
+      transferFinalizing=true;$('btnFinalizeTransfer').disabled=true;setStatus(`Verificando el envío anterior ${previous.requestFolio} sin crear otra solicitud...`);
       try{await finishPending(previous)}catch(e){setStatus('No se pudo confirmar el envío anterior. Se conserva su identificador para evitar un movimiento duplicado: '+(e?.message||e),'bad')}
-      finally{$('btnFinalizeTransfer').disabled=false}
+      finally{transferFinalizing=false;$('btnFinalizeTransfer').disabled=false}
       return;
     }
     if(!window.__mxViewerSalidaAuth?.username)window.mxRequireViewerSalidaAccess?.();
@@ -2857,12 +2905,12 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
     if(!window.confirm(question)){setStatus(retry?'La corrección se conservó en el carrito.':'Transferencia cancelada por el usuario.');return;}
     const requester=txt(retry?.solicitante||operator.username)||'MACROXEL TRANSFERENCIAS',request=buildTransferRequest(cart,d,requester,operator,retry);
     if(!request.items.length){setStatus('No hay productos válidos para enviar.','bad');return;}
-    $('btnFinalizeTransfer').disabled=true;setStatus(retry?`Reenviando corrección del folio ${request.requestFolio}...`:'Enviando solicitud...');
+    transferFinalizing=true;$('btnFinalizeTransfer').disabled=true;setStatus(retry?`Reenviando corrección del folio ${request.requestFolio}...`:'Enviando solicitud...');
     try{
       if(!inflightSave(request))throw new Error('No se pudo conservar el identificador de envío en este dispositivo. No se envió la transferencia.');
       await finishPending(request);
     }catch(e){setStatus('Envío sin confirmación: '+(e?.message||e)+'. Pulsa Finalizar de nuevo para comprobar el MISMO folio, sin mover existencias dos veces.','bad');}
-    finally{$('btnFinalizeTransfer').disabled=false;}
+    finally{transferFinalizing=false;$('btnFinalizeTransfer').disabled=false;}
   }
   function statusLabel(st){const n=norm(st);if(n==='APPLIED')return['applied','APLICADA'];if(n==='REJECTED')return['rejected','RECHAZADA'];if(n==='PROCESSING')return['processing','PROCESANDO'];return['pending','PENDIENTE'];}
   function rejectionReasonForItem(record,item){
@@ -2871,6 +2919,9 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
     return match||'';
   }
   async function reviewRejectedTransfer(id,button){
+    if(!canEditTransferDraft())return;
+    if(cart.length&&!confirm('Ya hay productos en el carrito. ¿Deseas sustituirlos por la transferencia rechazada?'))return;
+    const reviewBranch=transferDraftBranch;
     const rejected=loadHistory().find(row=>row.id===id);if(!rejected)return;
     if(norm(rejected.status||rejected.estado)!=='REJECTED'){alert('Esta transferencia ya no está rechazada.');return;}
     if(!window.__mxViewerSalidaAuth?.username)window.mxRequireViewerSalidaAccess?.();
@@ -2880,7 +2931,6 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
       const remote=await fetchJson('/transfer_requests/'+encodeURIComponent(c.branch)+'/'+encodeURIComponent(id)).catch(()=>null),base=remote&&Array.isArray(remote.items)&&remote.items.length?remote:rejected,d=directionFromRecord(base);
       if(!d)throw new Error('No se pudo identificar el sentido original de la transferencia.');
       const sourceItems=Array.isArray(base.items)?base.items:[];if(!sourceItems.length)throw new Error('El registro rechazado no contiene productos para revisar.');
-      $('transferDirection').value=d.code;lastDirection=d.code;updateDirectionUi();
       await loadLots(true).catch(()=>{});
       const lotCache=new Map(),reviewRows=[];
       for(const source of sourceItems){
@@ -2892,8 +2942,10 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
         reviewRows.push(Object.assign({},source,fresh||{},fresh?{}:{almacen:0,estantes:0,existencia:0},{descripcion:txt(source.descripcion||fresh?.descripcion),pzs:qty,origenDescontar:num(source.origenDescontar??qty),destinoSumar:num(source.destinoSumar??qty),directionCode:d.code,cantidadManualSinLimite:false,unidadesPorEmpaqueDetectadas:num(source.unidadesPorEmpaqueDetectadas||1),conservationMode:txt(source.conservationMode||'ONE_TO_ONE'),ampPacking:source.ampPacking?.enabled?source.ampPacking:null,__mxRejectedReview:Boolean(reason),__mxRejectedReason:reason}));
       }
       if(!reviewRows.some(row=>row.__mxRejectedReview))reviewRows.forEach(row=>{row.__mxRejectedReview=true;row.__mxRejectedReason=txt(base.message||rejected.message)||'Revisa cantidad, lote y existencia antes de reenviar.';});
+      if(reviewBranch!==transferCurrentBranch()||!canEditTransferDraft())return;
+      $('transferDirection').value=d.code;lastDirection=d.code;
       cart=reviewRows;reviewContext={id,record:Object.assign({},rejected,base,{id,requestFolio:txt(base.requestFolio||rejected.requestFolio||rejected.folio)})};
-      showTransfer();renderCart();setTransferCartOpen(true,{focusSearch:false});
+      persistTransferDraft();updateDirectionUi();showTransfer();renderCart();setTransferCartOpen(true,{focusSearch:false});
       const detail=txt(base.message||rejected.message),folio=txt(base.requestFolio||rejected.requestFolio||rejected.folio||id);
       setStatus(`Revisando folio ${folio}. Corrige los productos resaltados y pulsa Finalizar para reenviar el mismo folio.${detail?' Motivo: '+detail:''}`,'bad');
     }catch(e){alert('No se pudo cargar la transferencia para revisión: '+(e?.message||e));}
@@ -2947,14 +2999,17 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
   }
   async function pollResponses(){const c=cfg(),rows=loadHistory().filter(r=>['PENDING','PROCESSING','PENDIENTE'].includes(norm(r.status||r.estado))).slice(0,20);for(const r of rows){try{const response=await fetchJson('/transfer_responses/'+encodeURIComponent(c.branch)+'/'+encodeURIComponent(r.id));if(response?.status){const merged=Object.assign({},r,response,{estado:response.status,requestFolio:r.requestFolio||response.requestFolio});updateHistory(merged);if(norm(response.status)==='APPLIED'){loaded=false;window.dispatchEvent(new CustomEvent('mx-transfer-applied',{detail:response}));if(!$('transferView')?.classList.contains('mx-hidden'))setTimeout(()=>loadLots(true).catch(()=>{}),180)}}else{const q=await fetchJson('/transfer_requests/'+encodeURIComponent(c.branch)+'/'+encodeURIComponent(r.id));if(q?.status)updateHistory(Object.assign({},r,q,{estado:q.status,requestFolio:r.requestFolio||q.requestFolio}));}}catch(_e){}}}
   async function addPharmacyOrderToCart(order){
-    if(direction().code!=='A2E'){if(cart.length)throw new Error('Vacía el carrito antes de agregar un Pedido de farmacia.');$('transferDirection').value='A2E';lastDirection='A2E';updateDirectionUi();}
+    if(!canEditTransferDraft())throw new Error('Carrito protegido. Revisa el envío pendiente o la conexión.');
+    const orderBranch=transferDraftBranch;
+    if(selectedDirectionCode()!=='A2E'){if(cart.length)throw new Error('Vacía el carrito antes de agregar un Pedido de farmacia.');$('transferDirection').value='A2E';lastDirection='A2E';persistTransferDraft();updateDirectionUi();}
     await loadLots(false);const clave=norm(order?.clave||order?.c),wanted=Math.max(1,Math.ceil(num(order?.pzsRecomendadas||order?.recommended||order?.pzs)));
     const product=products.find(r=>norm(r.clave)===clave);if(!product)throw new Error('La clave no existe en el CPM sincronizado.');
     if(requiresManualAmpChoice(product))throw new Error('Cajas de ámpulas: confirma el fraccionamiento en Transferencias antes de mover existencias.');
     let lots=[];if(product.singleLot&&num(product.singleLot.almacen)>0)lots=[Object.assign({},product.singleLot,{descripcion:product.descripcion})];else lots=await window.mxSharedInventoryHub.lots(clave,false,product.seq);
     lots=(lots||[]).filter(r=>num(r.almacen)>0).sort((a,b)=>String(a.caducidad||'9999').localeCompare(String(b.caducidad||'9999')));if(!lots.length)throw new Error('No hay existencia disponible en Almacén para surtir esta clave.');
+    if(orderBranch!==transferCurrentBranch()||selectedDirectionCode()!=='A2E'||!canEditTransferDraft())throw new Error('Cambió la instalación o el sentido del carrito.');
     let remaining=wanted,added=0;for(const lot of lots){if(remaining<=0)break;const key=cartKey(lot),found=cart.find(x=>cartKey(x)===key),reserved=num(found?.pzs),available=Math.max(0,num(lot.almacen)-reserved),take=Math.min(remaining,available);if(take<=0)continue;if(found)found.pzs+=take;else cart.push(Object.assign({},lot,{descripcion:lot.descripcion||product.descripcion,pzs:take}));remaining-=take;added+=take;}
-    renderCart();if(!added)throw new Error('Las existencias de Almacén ya están reservadas en el carrito.');setStatus(remaining>0?`Se agregaron ${added} pzs; faltan ${remaining} por falta de Almacén.`:`Pedido agregado al carrito: ${added} pzs.` ,remaining>0?'':'ok');return{added,remaining};
+    persistTransferDraft();renderCart();if(!added)throw new Error('Las existencias de Almacén ya están reservadas en el carrito.');setStatus(remaining>0?`Se agregaron ${added} pzs; faltan ${remaining} por falta de Almacén.`:`Pedido agregado al carrito: ${added} pzs.` ,remaining>0?'':'ok');return{added,remaining};
   }
   window.mxViewerAddPharmacyOrderToCart=addPharmacyOrderToCart;
   window.mxTransferHistoryUpdate=updateHistory;
@@ -2969,7 +3024,7 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
       (lots||[]).find(r=>(!lot||norm(r.lote)===lot)&&(!cad||norm(r.caducidad||r.cad)===cad)&&(!bar||norm(r.codigo_barras||r.barcode)===bar))||null;
   };
   window.mxViewerShowTransfer=()=>{document.getElementById('pharmacyOrdersView')?.classList.add('mx-hidden');document.getElementById('tabPharmacyOrders')?.classList.remove('active');showTransfer();};
-  function showTransfer(){setTransferCartOpen(false,{focusSearch:false});updateFloatingCartButton();$('patientsView').classList.add('mx-hidden');$('inventoryView').classList.add('mx-hidden');$('pharmacyOrdersView')?.classList.add('mx-hidden');$('transferHistoryView')?.classList.add('mx-hidden');$('transferAdjustView')?.classList.add('mx-hidden');$('transferView').classList.remove('mx-hidden');$('tabPatients').classList.remove('active');$('tabInventory').classList.remove('active');$('tabPharmacyOrders')?.classList.remove('active');$('tabTransferHistory')?.classList.remove('active');$('tabTransferAdjust')?.classList.remove('active');$('tabTransfer').classList.add('active');updateFloatingCartButton();loadLots(false).catch(e=>{$('transferInventoryStatus').textContent='No se pudo consultar: '+e.message;$('transferResults').innerHTML='<div class="empty">Verifica que Macroxel esté abierto y haya sincronizado el CPM.</div>';});}
+  function showTransfer(){refreshTransferDraftScope();setTransferCartOpen(false,{focusSearch:false});updateFloatingCartButton();$('patientsView').classList.add('mx-hidden');$('inventoryView').classList.add('mx-hidden');$('pharmacyOrdersView')?.classList.add('mx-hidden');$('transferHistoryView')?.classList.add('mx-hidden');$('transferAdjustView')?.classList.add('mx-hidden');$('transferView').classList.remove('mx-hidden');$('tabPatients').classList.remove('active');$('tabInventory').classList.remove('active');$('tabPharmacyOrders')?.classList.remove('active');$('tabTransferHistory')?.classList.remove('active');$('tabTransferAdjust')?.classList.remove('active');$('tabTransfer').classList.add('active');updateFloatingCartButton();loadLots(false).catch(e=>{$('transferInventoryStatus').textContent='No se pudo consultar: '+e.message;$('transferResults').innerHTML='<div class="empty">Verifica que Macroxel esté abierto y haya sincronizado el CPM.</div>';});}
   let transferManualQrBusy=false;
   async function transferSearchEnter(e){
     if(e.key!=='Enter')return;
@@ -3001,11 +3056,26 @@ Se enviará a Macroxel y quedará guardada en Historial.`;
       transferView,{attributes:true,attributeFilter:['class']}
     );
     window.addEventListener('resize',()=>{if(!transferCartIsMobile())setTransferCartOpen(false,{focusSearch:false});else updateFloatingCartButton();});
-    lastDirection='';try{localStorage.removeItem(DIRECTION_KEY);}catch(_e){}if($('transferDirection')){$('transferDirection').value='';$('transferDirection').addEventListener('change',e=>{const next=e.currentTarget.value==='E2A'?'E2A':e.currentTarget.value==='A2E'?'A2E':'';if(cart.length&&!confirm('Cambiar el sentido vaciará el carrito actual. ¿Continuar?')){e.currentTarget.value=lastDirection;return;}cart=[];reviewContext=null;lastDirection=next;updateDirectionUi();if(next)setStatus('Sentido seleccionado. Busca los productos para el origen elegido.','ok');else setStatus('Selecciona el sentido de la transferencia.','bad');});}updateDirectionUi();
-    const oldPatients=$('tabPatients').onclick,oldInventory=$('tabInventory').onclick;$('tabPatients').onclick=()=>{setTransferCartOpen(false,{focusSearch:false});$('transferView').classList.add('mx-hidden');$('tabTransfer').classList.remove('active');oldPatients&&oldPatients();};$('tabInventory').onclick=()=>{setTransferCartOpen(false,{focusSearch:false});$('transferView').classList.add('mx-hidden');$('tabTransfer').classList.remove('active');oldInventory&&oldInventory();};$('tabTransfer').onclick=showTransfer;$('transferCartQ').addEventListener('input',renderCart);$('transferCartQ').addEventListener('search',renderCart);$('transferQ').addEventListener('input',()=>{transferSearchSelectArmed=false;clearTimeout(searchTimer);searchTimer=setTimeout(renderResults,80);});$('transferQ').addEventListener('focus',()=>{if(transferSearchSelectArmed){transferSelectSearchNow();requestAnimationFrame(transferSelectSearchNow);}});$('transferQ').addEventListener('click',()=>{if(transferSearchSelectArmed)transferSelectSearchNow();});$('transferQ').addEventListener('keydown',transferSearchEnter);$('transferKeyboardToggle').onclick=()=>transferApplyKeyboardMode(transferSearchKeyboardMode==='numeric'?'text':'numeric',true);transferApplyKeyboardMode('numeric',false);$('btnClearTransferCart').onclick=()=>{if(!cart.length){setStatus('El carrito ya está vacío.');return;}const productsCount=cart.length,pieces=cart.reduce((sum,row)=>sum+num(row.pzs),0);const ok=window.confirm(`¿Limpiar el carrito?\n\nSe eliminarán ${productsCount} producto${productsCount===1?'':'s'} y ${pieces} pieza${pieces===1?'':'s'}.\n\nEsta acción no se puede deshacer.`);if(!ok){setStatus('Se conservó el contenido del carrito.');return;}cart=[];renderCart();setStatus('Carrito limpio.','ok');};$('btnFinalizeTransfer').onclick=finalize;$('tabTransferHistory').onclick=showTransferHistory;$('tabTransferAdjust').onclick=showTransferAdjust;$('btnDeleteTransferHistory').onclick=deleteTransferHistory;$('transferQtyCancel').onclick=closeQty;$('transferQtyAccept').onclick=addSelected;$('transferQtyInput').addEventListener('focus',()=>{if(transferQtySelectArmed){transferSelectQtyNow();requestAnimationFrame(transferSelectQtyNow);}});$('transferQtyInput').addEventListener('click',()=>{if(transferQtySelectArmed)transferSelectQtyNow();});$('transferQtyInput').addEventListener('input',e=>{transferQtySelectArmed=false;const clean=String(e.target.value||'').replace(/\D+/g,'');if(e.target.value!==clean)e.target.value=clean;updateQtyTransferSummary();});$('mxTransferPackEnabled').addEventListener('change',showAmpFields);for(const id of ['mxTransferPackStoredUnit','mxTransferAmpPerInner','mxTransferInnerPerMaster','mxTransferPackMoveUnit','mxTransferPackConfirm'])$(id).addEventListener('input',updateQtyTransferSummary);$('transferQtyInput').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();if(!e.repeat)addSelected();}if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeQty();}});$('transferQtyModal').addEventListener('click',e=>{if(e.target===$('transferQtyModal'))closeQty();});
+    restoreTransferDraft();
+    if($('transferDirection')){
+      $('transferDirection').value=lastDirection;
+      $('transferDirection').addEventListener('change',e=>{
+        const next=e.currentTarget.value==='E2A'?'E2A':e.currentTarget.value==='A2E'?'A2E':'';
+        if(!canEditTransferDraft()){e.currentTarget.value=lastDirection;return;}
+        if(next===lastDirection){e.currentTarget.value=lastDirection;return;}
+        if(cart.length&&(!e.isTrusted||!confirm('Cambiar el sentido vaciará el carrito actual. ¿Continuar?'))){e.currentTarget.value=lastDirection;return;}
+        cart=[];reviewContext=null;selectedItem=null;lastDirection=next;closeQty();persistTransferDraft();updateDirectionUi();
+        if(next)setStatus('Sentido seleccionado. Busca los productos para el origen elegido.','ok');else setStatus('Selecciona el sentido de la transferencia.','bad');
+      });
+    }
+    updateDirectionUi();
+    window.addEventListener('mx-viewer-binding-updated',refreshTransferDraftScope);
+    window.addEventListener('mx-module-active-change',e=>{try{if(e.detail?.active==='transfer')sessionStorage.setItem('mx_transfer_active_v404','1');else sessionStorage.removeItem('mx_transfer_active_v404');}catch(_e){}});
+    window.mxTransferResumeDraft=()=>{try{return sessionStorage.getItem('mx_transfer_active_v404')==='1'&&window.mxTransferHasDraft();}catch(_e){return false;}};
+    const oldPatients=$('tabPatients').onclick,oldInventory=$('tabInventory').onclick;$('tabPatients').onclick=()=>{setTransferCartOpen(false,{focusSearch:false});$('transferView').classList.add('mx-hidden');$('tabTransfer').classList.remove('active');oldPatients&&oldPatients();};$('tabInventory').onclick=()=>{setTransferCartOpen(false,{focusSearch:false});$('transferView').classList.add('mx-hidden');$('tabTransfer').classList.remove('active');oldInventory&&oldInventory();};$('tabTransfer').onclick=showTransfer;$('transferCartQ').addEventListener('input',renderCart);$('transferCartQ').addEventListener('search',renderCart);$('transferQ').addEventListener('input',()=>{transferSearchSelectArmed=false;clearTimeout(searchTimer);searchTimer=setTimeout(renderResults,80);});$('transferQ').addEventListener('focus',()=>{if(transferSearchSelectArmed){transferSelectSearchNow();requestAnimationFrame(transferSelectSearchNow);}});$('transferQ').addEventListener('click',()=>{if(transferSearchSelectArmed)transferSelectSearchNow();});$('transferQ').addEventListener('keydown',transferSearchEnter);$('transferKeyboardToggle').onclick=()=>transferApplyKeyboardMode(transferSearchKeyboardMode==='numeric'?'text':'numeric',true);transferApplyKeyboardMode('numeric',false);$('btnClearTransferCart').onclick=()=>{if(!canEditTransferDraft())return;if(!cart.length){setStatus('El carrito ya está vacío.');return;}const productsCount=cart.length,pieces=cart.reduce((sum,row)=>sum+num(row.pzs),0);const ok=window.confirm(`¿Limpiar el carrito?\n\nSe eliminarán ${productsCount} producto${productsCount===1?'':'s'} y ${pieces} pieza${pieces===1?'':'s'}.\n\nEsta acción no se puede deshacer.`);if(!ok){setStatus('Se conservó el contenido del carrito.');return;}cart=[];reviewContext=null;selectedItem=null;persistTransferDraft();renderCart();setStatus('Carrito limpio.','ok');};$('btnFinalizeTransfer').onclick=finalize;$('tabTransferHistory').onclick=showTransferHistory;$('tabTransferAdjust').onclick=showTransferAdjust;$('btnDeleteTransferHistory').onclick=deleteTransferHistory;$('transferQtyCancel').onclick=closeQty;$('transferQtyAccept').onclick=addSelected;$('transferQtyInput').addEventListener('focus',()=>{if(transferQtySelectArmed){transferSelectQtyNow();requestAnimationFrame(transferSelectQtyNow);}});$('transferQtyInput').addEventListener('click',()=>{if(transferQtySelectArmed)transferSelectQtyNow();});$('transferQtyInput').addEventListener('input',e=>{transferQtySelectArmed=false;const clean=String(e.target.value||'').replace(/\D+/g,'');if(e.target.value!==clean)e.target.value=clean;updateQtyTransferSummary();});$('mxTransferPackEnabled').addEventListener('change',showAmpFields);for(const id of ['mxTransferPackStoredUnit','mxTransferAmpPerInner','mxTransferInnerPerMaster','mxTransferPackMoveUnit','mxTransferPackConfirm'])$(id).addEventListener('input',updateQtyTransferSummary);$('transferQtyInput').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();if(!e.repeat)addSelected();}if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeQty();}});$('transferQtyModal').addEventListener('click',e=>{if(e.target===$('transferQtyModal'))closeQty();});
     $('transferLotsClose').onclick=()=>$('transferLotsModal').classList.remove('show');
     $('transferLotsModal').addEventListener('click',e=>{if(e.target===$('transferLotsModal'))$('transferLotsModal').classList.remove('show');});
-    window.addEventListener('mx-viewer-config-changed',()=>{loaded=false;mxTransferProductsSig='';renderHistory();if(!$('transferView').classList.contains('mx-hidden'))transferBackgroundSync(true).catch(()=>{});});
+    window.addEventListener('mx-viewer-config-changed',()=>{refreshTransferDraftScope();loaded=false;mxTransferProductsSig='';renderHistory();if(!$('transferView').classList.contains('mx-hidden'))transferBackgroundSync(true).catch(()=>{});});
     window.addEventListener('mx-viewer-licensed',()=>{if(!$('transferView').classList.contains('mx-hidden'))transferBackgroundSync(false).catch(()=>{});});
     window.addEventListener('mx-shared-inventory-updated',e=>{
       if(e?.detail?.source!=='principal')return;
@@ -5585,8 +5655,10 @@ function bindButtons(){
  const back=$('mxModuleBackV103');if(back&&back.dataset.mxNavV111!=='1'){back.dataset.mxNavV111='1';back.addEventListener('click',e=>{e.preventDefault();e.stopImmediatePropagation();goHome()},true)}
 }
 function init(){
- // Cada apertura o recarga inicia en Módulos, incluso si la URL conservaba #transferencias.
- captureLegacy();bindButtons();bindFoldersV326();active='';setHash('');ready=true;enforce();announce();
+ // En recargas, recuperar Transferencias si hay un borrador activo de esta instalación.
+ const resumeTransfer=window.mxTransferResumeDraft?.()||(hashModule()==='transfer'&&window.mxTransferHasDraft?.());
+  captureLegacy();bindButtons();bindFoldersV326();active='';ready=true;
+  if(resumeTransfer)navigate('transfer',{load:true});else{setHash('');enforce();announce();}
  window.addEventListener('hashchange',()=>{const k=hashModule();if(valid(k)&&k!==active)navigate(k,{load:true});else if(!valid(k)&&active==='transfer'){setHash('transfer');enforce();}else if(!valid(k)&&active)goHome({hash:false})});
  window.mxTransferStableNavigation={get active(){return active},get home(){return !valid(active)},open:k=>navigate(k,{load:true}),goHome,enforce};window.mxResumeSync=async(reason='manual')=>{const k=active;if(!valid(k))return true;try{if(k==='transfer')return await window.mxTransferBackgroundSync?.(false);if(k==='surtido')return await window.mxSurtidoResumeSync?.();if(k==='recipes')return await window.mxRecipesResumeSync?.();if(k==='analysis')return await window.mxAnalysisActivate?.(true);if(k==='antibiotics')return await window.mxTransferAntibioticsResumeSync?.();if(k==='authorizations')return await window.mxControlCentralViewerAuthResume?.();if(k==='adjust'){try{window.mxSharedInventoryHub?.invalidate?.()}catch(_e){}await window.mxSharedInventoryHub?.allLotsRows?.(true);await window.mxRefreshInventoryCountMetadataV10154?.().catch?.(()=>{});return true}if(k==='patients'){enforce();return true}return true}catch(_e){enforce();return false}};
 }
